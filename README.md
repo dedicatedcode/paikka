@@ -655,7 +655,16 @@ Latency metrics are warm-JIT/warm-cache steady-state numbers. For cold-start mea
 
 ## Integration with Reitti
 
-TBA
+[Reitti](https://github.com/dedicatedcode/reitti) uses PAIKKA as its default reverse geocoding service. A fresh Reitti installation comes pre-configured with the [official PAIKKA instance](https://geo.dedicatedcode.com), so place names and addresses work out of the box without any additional setup.
+
+That default comes with a trade-off: when Reitti resolves a significant place, the coordinates of that place are sent to `geo.dedicatedcode.com`. No other Reitti data leaves your server, but if you want **maximum privacy**, self-host PAIKKA and keep geocoding entirely on your own infrastructure:
+
+1. Prepare and import an OSM extract as described in [Data Preparation](#data-preparation), then start the service as described in [Running with Docker](#running-with-docker).
+2. In Reitti, open **Settings → Geocoding**.
+3. Edit the `Paikka` service and replace `https://geo.dedicatedcode.com` with the URL of your own instance, for example `http://paikka.local:8080`.
+4. Make sure no other geocoding service that points at an external provider is enabled.
+
+Reitti also supports other geocoders (Nominatim, Photon, GeoApify) and can run without any geocoding service at all — places simply stay unnamed. See the [Reitti Geocoding Guide](https://www.dedicatedcode.com/projects/reitti/latest/configurations/reverse-geocoding/) for details.
 
 ## Getting Support
 
