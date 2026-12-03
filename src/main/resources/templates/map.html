@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Paikka Query Locations</title>
+    <link rel="stylesheet" href="/css/maplibre-gl.css">
     <link rel="stylesheet" href="/css/dark-theme.css">
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 </head>
 <body class="map-page">
     <div class="container">
@@ -74,40 +74,96 @@
         </div>
     </div>
 
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="/js/vendor/maplibre-gl.js"></script>
+    <script src="/js/vendor/maplibre-gl-equal-earth.umd.js"></script>
     <script>
-        // Initialize map
-        const map = L.map('map').setView([50.0, 10.0], 4);
+        // maplibre-gl 4.7.1 and maplibre-gl-equal-earth 0.2.1 (see /js/vendor)
+        // Query squares are drawn as GeoJSON on top of the map. The eq2merc tiles are
+        // Equal Earth at z < 3 and Web Mercator at z >= 3, so the overlay has to be
+        // projected with the matching coordinate space and swapped at the threshold.
+        const QUERY_ZOOM_SWITCH = 3;
 
-        // Add dark tile layer as base
-        const darkLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
-            attribution: 'Tiles © Esri — Source: Esri, HERE, Garmin, © OpenStreetMap contributors',
-            maxZoom: 19,
-            maxNativeZoom: 16
-        }).addTo(map);
+        const loadingEl = document.querySelector('.loading');
+        let mapReady = false;
+        let dataReady = false;
 
-        // Function to get square opacity based on query count (for uncovering effect)
-        function getSquareOpacity(queryCount) {
-            // Higher query count = more transparent = more light shows through
-            const maxOpacity = 0.9;
-            const minOpacity = 0.3;
-
-            if (queryCount >= 100) return minOpacity; // Most transparent
-            if (queryCount >= 20) return minOpacity + (maxOpacity - minOpacity) * 0.3;
-            return maxOpacity; // Least transparent
+        function maybeHideLoading() {
+            if (mapReady && dataReady && loadingEl) {
+                loadingEl.style.display = 'none';
+            }
         }
 
-        // Function to get square border color (golden accent for visibility)
-        function getSquareBorderColor(queryCount) {
-            return '#daa520'; // Golden color from theme
-        }
+        // Toned down dark style on top of the bbox.earth eq2merc country tiles.
+        const mapStyle = {
+            version: 8,
+            name: 'paikka-eq2merc-dark',
+            sources: {
+                countries: {
+                    type: 'vector',
+                    url: 'https://assets.bbox.earth/tiles/ne_extracts_8857_3857/ne_countries.json',
+                    attribution: '<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener">Natural Earth</a>'
+                }
+            },
+            layers: [
+                {
+                    id: 'background',
+                    type: 'background',
+                    paint: {
+                        'background-color': '#1a1a1a'
+                    }
+                },
+                {
+                    id: 'country-fill',
+                    type: 'fill',
+                    source: 'countries',
+                    'source-layer': 'country',
+                    paint: {
+                        'fill-color': '#262626',
+                        'fill-antialias': true
+                    }
+                },
+                {
+                    id: 'country-outline',
+                    type: 'line',
+                    source: 'countries',
+                    'source-layer': 'country',
+                    layout: {
+                        'line-join': 'round'
+                    },
+                    paint: {
+                        'line-color': '#3a3a3a',
+                        'line-width': ['interpolate', ['linear'], ['zoom'], 0, 0.4, 3, 0.8, 6, 1.2],
+                        'line-opacity': 0.9
+                    }
+                }
+            ]
+        };
 
-        // Function to get square fill color (gray to white based on activity)
-        function getSquareFillColor(queryCount) {
-            if (queryCount >= 100) return '#ffffff'; // White for high activity
-            if (queryCount >= 20) return '#cccccc';  // Light gray for medium activity
-            return '#888888'; // Dark gray for low activity
-        }
+        const map = new maplibregl.Map({
+            container: 'map',
+            style: mapStyle,
+            center: [0, 0],
+            zoom: 1.2,
+            minZoom: 1,
+            maxZoom: 6,
+            dragRotate: false,
+            pitchWithRotate: false,
+            touchPitch: false,
+            renderWorldCopies: false,
+            attributionControl: true
+        });
+
+        new maplibregleqearth.EqualEarthCoordTransform(map, QUERY_ZOOM_SWITCH);
+        map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-left');
+        map.touchZoomRotate.disableRotation();
+
+        let locations = null;
+        let realCollection = null;
+        let eqCollection = null;
+        let sourceReady = false;
+        let currentMode = null;
+        let hoveredId = null;
+        let popup = null;
 
         // Function to calculate 50km square bounds
         function get50kmSquareBounds(lat, lon) {
@@ -122,54 +178,196 @@
             ];
         }
 
+        function buildQueryCollection(items, project) {
+            return {
+                type: 'FeatureCollection',
+                features: items.map(location => {
+                    const square = get50kmSquareBounds(location.lat, location.lon);
+                    const south = square[0][0];
+                    const west = square[0][1];
+                    const north = square[1][0];
+                    const east = square[1][1];
+                    const ring = [
+                        [west, south],
+                        [east, south],
+                        [east, north],
+                        [west, north],
+                        [west, south]
+                    ].map(project);
+
+                    return {
+                        type: 'Feature',
+                        properties: {
+                            queryCount: location.queryCount,
+                            lat: location.lat,
+                            lon: location.lon,
+                            lastQueried: location.lastQueried
+                        },
+                        geometry: {
+                            type: 'Polygon',
+                            coordinates: [ring]
+                        }
+                    };
+                })
+            };
+        }
+
+        function boundsOf(collection) {
+            const bounds = new maplibregl.LngLatBounds();
+            collection.features.forEach(feature => {
+                feature.geometry.coordinates[0].forEach(coordinate => bounds.extend(coordinate));
+            });
+            return bounds;
+        }
+
+        function frameToData() {
+            if (!realCollection || realCollection.features.length === 0) {
+                return;
+            }
+
+            const realBounds = boundsOf(realCollection);
+            const realCamera = map.cameraForBounds(realBounds, { padding: 80 });
+            let useEqualEarth = !realCamera || realCamera.zoom < QUERY_ZOOM_SWITCH;
+            let bounds = useEqualEarth ? boundsOf(eqCollection) : realBounds;
+            let camera = map.cameraForBounds(bounds, { padding: 80 });
+
+            if (camera && useEqualEarth && camera.zoom >= QUERY_ZOOM_SWITCH) {
+                useEqualEarth = false;
+                bounds = realBounds;
+                camera = map.cameraForBounds(bounds, { padding: 80 }) || camera;
+            }
+
+            if (!camera) {
+                return;
+            }
+
+            const target = {
+                center: camera.center,
+                zoom: Math.max(map.getMinZoom(), Math.min(camera.zoom, map.getMaxZoom()))
+            };
+
+            // Jump without letting the Equal Earth plugin reinterpret our computed camera.
+            const previousTransform = map.transformCameraUpdate;
+            map.transformCameraUpdate = null;
+            map.jumpTo(target);
+            map.transformCameraUpdate = previousTransform;
+        }
+
+        function setQueryMode(useEqualEarth, force) {
+            if (!force && useEqualEarth === currentMode) {
+                return;
+            }
+            currentMode = useEqualEarth;
+
+            if (!sourceReady || !realCollection) {
+                return;
+            }
+
+            map.getSource('queries').setData(useEqualEarth ? eqCollection : realCollection);
+
+            if (popup) {
+                popup.remove();
+                popup = null;
+            }
+            hoveredId = null;
+        }
+
+        function applyLocationData() {
+            realCollection = buildQueryCollection(locations, coordinate => coordinate);
+            eqCollection = buildQueryCollection(locations, maplibregleqearth.geogLonLat_to_eqmercLonLat);
+
+            frameToData();
+            setQueryMode(map.getZoom() < QUERY_ZOOM_SWITCH, true);
+        }
+
+        function initLayers() {
+            map.addSource('queries', {
+                type: 'geojson',
+                data: { type: 'FeatureCollection', features: [] },
+                generateId: true
+            });
+
+            map.addLayer({
+                id: 'queries-fill',
+                type: 'fill',
+                source: 'queries',
+                paint: {
+                    'fill-color': ['step', ['get', 'queryCount'], '#888888', 20, '#cccccc', 100, '#ffffff'],
+                    'fill-opacity': ['step', ['get', 'queryCount'], 0.9, 20, 0.6, 100, 0.3]
+                }
+            });
+
+            map.addLayer({
+                id: 'queries-outline',
+                type: 'line',
+                source: 'queries',
+                paint: {
+                    'line-color': '#daa520',
+                    'line-width': ['case', ['boolean', ['feature-state', 'hover'], false], 2.5, 1],
+                    'line-opacity': 0.8
+                }
+            });
+
+            map.on('mousemove', 'queries-fill', event => {
+                map.getCanvas().style.cursor = 'pointer';
+                if (event.features.length === 0) {
+                    return;
+                }
+
+                const nextId = event.features[0].id;
+                if (hoveredId !== null && hoveredId !== nextId) {
+                    map.setFeatureState({ source: 'queries', id: hoveredId }, { hover: false });
+                }
+                hoveredId = nextId;
+                map.setFeatureState({ source: 'queries', id: hoveredId }, { hover: true });
+            });
+
+            map.on('mouseleave', 'queries-fill', () => {
+                map.getCanvas().style.cursor = '';
+                if (hoveredId !== null) {
+                    map.setFeatureState({ source: 'queries', id: hoveredId }, { hover: false });
+                    hoveredId = null;
+                }
+            });
+
+            map.on('click', 'queries-fill', event => {
+                const properties = event.features[0].properties;
+                if (popup) {
+                    popup.remove();
+                }
+                popup = new maplibregl.Popup({ offset: 8 })
+                    .setLngLat(event.lngLat)
+                    .setHTML(`
+                        <strong>Location Stats</strong><br>
+                        Area Center: ${Number(properties.lat).toFixed(1)}, ${Number(properties.lon).toFixed(1)}<br>
+                        Coverage: ~50km × 50km<br>
+                        Query Count: ${Number(properties.queryCount)}<br>
+                        Last Queried: ${new Date(properties.lastQueried).toLocaleDateString()}
+                    `)
+                    .addTo(map);
+            });
+
+            sourceReady = true;
+            mapReady = true;
+            maybeHideLoading();
+
+            if (locations) {
+                applyLocationData();
+            }
+        }
+
+        map.on('load', initLayers);
+        map.on('zoom', () => setQueryMode(map.getZoom() < QUERY_ZOOM_SWITCH));
+
         // Load and display location data
         fetch('/admin/api/location-stats')
             .then(response => response.json())
             .then(data => {
-                // Remove loading message
-                document.querySelector('.loading').style.display = 'none';
+                locations = data;
+                dataReady = true;
 
-                // Add square markers to map
-                data.forEach(location => {
-                    const bounds = get50kmSquareBounds(location.lat, location.lon);
-
-                    // Create rectangle representing ~50km area
-                    const rectangle = L.rectangle(bounds, {
-                        color: getSquareBorderColor(location.queryCount),
-                        weight: 1,
-                        opacity: 0.8,
-                        fillColor: getSquareFillColor(location.queryCount),
-                        fillOpacity: getSquareOpacity(location.queryCount)
-                    }).addTo(map);
-
-                    // Add popup with details
-                    rectangle.bindPopup(`
-                        <strong>Location Stats</strong><br>
-                        Area Center: ${location.lat.toFixed(1)}, ${location.lon.toFixed(1)}<br>
-                        Coverage: ~50km × 50km<br>
-                        Query Count: ${location.queryCount}<br>
-                        Last Queried: ${new Date(location.lastQueried).toLocaleDateString()}
-                    `);
-
-                    // Add hover effect to highlight the square
-                    rectangle.on('mouseover', function() {
-                        this.setStyle({
-                            weight: 2,
-                            opacity: 1
-                        });
-                    });
-
-                    rectangle.on('mouseout', function() {
-                        this.setStyle({
-                            weight: 1,
-                            opacity: 0.8
-                        });
-                    });
-                });
-
-                // Update info panel
                 const totalLocations = data.length;
-                const locationQueries = data.reduce((sum, loc) => sum + loc.queryCount, 0);
+                const locationQueries = data.reduce((sum, location) => sum + location.queryCount, 0);
                 const avgQueries = totalLocations > 0 ? (locationQueries / totalLocations).toFixed(1) : 0;
                 const lastUpdated = data.length > 0 ?
                     new Date(Math.max(...data.map(d => new Date(d.lastQueried)))).toLocaleDateString() :
@@ -179,17 +377,18 @@
                 document.getElementById('avg-queries').textContent = avgQueries;
                 document.getElementById('last-updated').textContent = lastUpdated;
 
-                // Fit map to show all markers if we have data
-                if (data.length > 0) {
-                    const group = new L.featureGroup(map._layers);
-                    if (Object.keys(group._layers).length > 0) {
-                        map.fitBounds(group.getBounds().pad(0.1));
-                    }
+                maybeHideLoading();
+
+                if (sourceReady) {
+                    applyLocationData();
                 }
             })
             .catch(error => {
                 console.error('Error loading location data:', error);
-                document.querySelector('.loading').textContent = 'Error loading location data';
+                if (loadingEl) {
+                    loadingEl.textContent = 'Error loading location data';
+                    loadingEl.style.display = '';
+                }
             });
 
         // Load global query summary stats
