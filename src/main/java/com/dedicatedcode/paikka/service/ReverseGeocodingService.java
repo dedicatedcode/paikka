@@ -21,6 +21,11 @@ import com.dedicatedcode.paikka.dto.POIResponse;
 import com.dedicatedcode.paikka.flatbuffers.*;
 import com.dedicatedcode.paikka.service.geometry.EncodedGeometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
+import com.dedicatedcode.paikka.service.history.EntityKey;
+import com.dedicatedcode.paikka.service.history.HistoryDateParser;
+import com.dedicatedcode.paikka.service.history.HistoryEntry;
+import com.dedicatedcode.paikka.service.history.HistoryMode;
+import com.dedicatedcode.paikka.service.history.HistoryTimelineMerger;
 import jakarta.annotation.PreDestroy;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBReader;
@@ -153,24 +158,18 @@ public class ReverseGeocodingService {
         }
     }
 
-    /**
-     * Find nearby POIs to the given coordinates.
-     *
-     * @param lat Latitude in degrees
-     * @param lon Longitude in degrees
-     * @param lang Language code for localized names
-     * @param limit Maximum number of results to return
-     * @return List of POI information with hierarchy
-     */
-    public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit) {
-        logger.debug("Finding nearby POIs for lat={}, lon={}, lang={}, limit={}", lat, lon, lang, limit);
+    public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit,
+                                            Long epochSeconds, HistoryMode historyMode) {
+        HistoryMode mode = historyMode == null ? HistoryMode.NONE : historyMode;
+        logger.debug("Finding nearby POIs for lat={}, lon={}, lang={}, limit={}, date={}, history={}",
+                lat, lon, lang, limit, epochSeconds, mode);
 
         long requestStart = System.nanoTime();
-        long poiLoadNanos = 0;
-        long buildingLookupNanos = 0;
-        int searchedShardCount = 0;
-        int buildingShardCount = 0;
-        int indexedBuildingCount = 0;
+        long poiLoadNanos;
+        long buildingLookupNanos;
+        int searchedShardCount;
+        int buildingShardCount;
+        int indexedBuildingCount;
 
         try {
             if (shardsDb == null) {
@@ -184,7 +183,7 @@ public class ReverseGeocodingService {
             long poiLoadStart = System.nanoTime();
 
             // Load POIs from center shard first
-            List<POIData> allPOIs = new ArrayList<>(loadPOIsFromShard(centerShardId));
+            List<POIData> allPOIs = new ArrayList<>(loadPOIsFromShard(centerShardId, epochSeconds, mode));
             searchedShards.add(centerShardId);
 
             // Get expanding rings of neighbor shards
@@ -202,7 +201,7 @@ public class ReverseGeocodingService {
                 List<POIData> ringPOIs = new ArrayList<>();
                 for (long shardId : ringShards) {
                     if (!searchedShards.contains(shardId)) {
-                        ringPOIs.addAll(loadPOIsFromShard(shardId));
+                        ringPOIs.addAll(loadPOIsFromShard(shardId, epochSeconds, mode));
                         searchedShards.add(shardId);
                     }
                 }
@@ -225,17 +224,18 @@ public class ReverseGeocodingService {
             searchedShardCount = searchedShards.size();
 
             // Select the closest POIs up to the limit, preferring named/addressed results.
-            List<POIData> closestPOIs = selectPOIs(findCandidatesWithinRadius(allPOIs, lat, lon), limit);
+            List<POIWithDistance> candidates = dedupeByEntity(findCandidatesWithinRadius(allPOIs, lat, lon));
+            List<POIData> closestPOIs = selectPOIs(candidates, limit);
 
             // Convert POIs to response format and enhance with building info if needed
             List<POIResponse> results = new ArrayList<>();
             long buildingLookupStart = System.nanoTime();
             try (BuildingService.BuildingLookupContext buildingContext = buildingService.newLookupContext()) {
                 for (POIData poi : closestPOIs) {
-                    POIResponse response = convertPOIToResponse(poi, lat, lon, lang, buildingContext);
+                    POIResponse response = convertPOIToResponse(poi, lat, lon, lang, epochSeconds, mode, buildingContext);
 
                     // Enhance with building information if this is a building or related to a building
-                    enhanceWithBuildingInfo(response, poi, buildingContext);
+                    enhanceWithBuildingInfo(response, poi, epochSeconds, buildingContext);
 
                     results.add(response);
                 }
@@ -260,7 +260,7 @@ public class ReverseGeocodingService {
         }
     }
 
-    private List<POIData> loadPOIsFromShard(long shardId) throws RocksDBException {
+    private List<POIData> loadPOIsFromShard(long shardId, Long epochSeconds, HistoryMode historyMode) throws RocksDBException {
         if (shardsDb == null) {
             logger.debug("RocksDB not initialized");
             return Collections.emptyList();
@@ -268,113 +268,190 @@ public class ReverseGeocodingService {
 
         byte[] key = s2Helper.longToByteArray(shardId);
         byte[] data = shardsDb.get(key);
-
         if (data == null) {
-            logger.debug("No data found for shard: {}", shardId);
             return Collections.emptyList();
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data);
-        POIList poiList = POIList.getRootAsPOIList(buffer);
+        POIList poiList = POIList.getRootAsPOIList(ByteBuffer.wrap(data));
         List<POIData> pois = new ArrayList<>();
-
-        logger.debug("Found {} POIs in shard {}", poiList.poisLength(), shardId);
+        long now = System.currentTimeMillis() / 1000L;
 
         for (int i = 0; i < poiList.poisLength(); i++) {
             POI poi = poiList.pois(i);
-            logger.debug("POI {}: type={}, subtype={}, names={}, hierarchy={}",
-                poi.id(), poi.type(), poi.subtype(), poi.namesLength(), poi.hierarchyLength());
+            LoadedState selected = null;
 
-            // Copy names immediately while FlatBuffer is valid
-            Map<String, String> names = new HashMap<>();
-            for (int j = 0; j < poi.namesLength(); j++) {
-                Name name = poi.names(j);
-                String lang = name.lang();
-                String text = name.text();
-                if (lang != null && text != null) {
-                    names.put(lang, text);
-                    logger.debug("Copied name: lang='{}', text='{}'", lang, text);
-                }
-            }
-
-            // Copy address if present
-            AddressData addressData = null;
-            if (poi.address() != null) {
-                Address address = poi.address();
-                String street = address.street();
-                String houseNumber = address.houseNumber();
-                String postcode = address.postcode();
-                String city = address.city();
-                String country = address.country();
-
-                // Only create AddressData if at least one field is present
-                if (street != null || houseNumber != null || postcode != null || city != null || country != null) {
-                    addressData = new AddressData(
-                        street,
-                        houseNumber,
-                        postcode,
-                        city,
-                        country
-                    );
-                    logger.debug("Copied address: street='{}', houseNumber='{}', postcode='{}', city='{}', country='{}'",
-                        street, houseNumber, postcode, city, country);
-                }
-            }
-
-            // Copy hierarchy immediately while FlatBuffer is valid
-            List<HierarchyData> hierarchy = new ArrayList<>();
-            for (int j = 0; j < poi.hierarchyLength(); j++) {
-                HierarchyItem item = poi.hierarchy(j);
-                String itemType = item.type();
-                String itemName = item.name();
-                hierarchy.add(new HierarchyData(
-                    item.level(),
-                    itemType != null ? itemType : "unknown",
-                    itemName != null ? itemName : "Unknown",
-                    item.code(),
-                    item.osmId()
-                ));
-                logger.debug("Copied hierarchy: level={}, type={}, name={}",
-                    item.level(), itemType, itemName);
-            }
-
-            // Copy boundary geometry if present
-            EncodedGeometry boundaryData = null;
-            if (poi.boundary() != null) {
-                com.dedicatedcode.paikka.flatbuffers.Geometry boundary = poi.boundary();
-                if (boundary.dataLength() > 0) {
-                    byte[] boundaryBytes = new byte[boundary.dataLength()];
-                    ByteBuffer boundaryBuffer = boundary.dataAsByteBuffer();
-                    if (boundaryBuffer != null) {
-                        boundaryBuffer.get(boundaryBytes);
-                    } else {
-                        for (int k = 0; k < boundary.dataLength(); k++) {
-                            boundaryBytes[k] = (byte) boundary.data(k);
+            if (epochSeconds == null) {
+                if (isActive(poi.validFrom(), poi.validTo(), now)) {
+                    selected = loadState(poi);
+                } else {
+                    PoiVersion reusable = new PoiVersion();
+                    for (int j = 0; j < poi.historyLength(); j++) {
+                        poi.history(reusable, j);
+                        if (isActive(reusable.validFrom(), reusable.validTo(), now)) {
+                            if (selected == null || reusable.validFrom() >= selected.validFrom()) {
+                                selected = loadState(reusable);
+                            }
                         }
                     }
-                    boundaryData = new EncodedGeometry((byte) boundary.format(), boundaryBytes);
-                    logger.debug("Copied boundary geometry: {} bytes, format {}", boundaryBytes.length, boundary.format());
+                }
+            } else {
+                PoiVersion reusable = new PoiVersion();
+                for (int j = 0; j < poi.historyLength(); j++) {
+                    poi.history(reusable, j);
+                    if (isActive(reusable.validFrom(), reusable.validTo(), epochSeconds)) {
+                        if (selected == null || reusable.validFrom() >= selected.validFrom()) {
+                            selected = loadState(reusable);
+                        }
+                    }
+                }
+                if (isActive(poi.validFrom(), poi.validTo(), epochSeconds)) {
+                    if (selected == null || poi.validFrom() >= selected.validFrom()) {
+                        selected = loadState(poi);
+                    }
                 }
             }
+            if (selected == null) {
+                continue;
+            }
 
-            // Create POIData with copied data
-            POIData poiData = new POIData(
-                poi.id(),
-                poi.lat(),
-                poi.lon(),
-                poi.type(),
-                poi.subtype(),
-                names,
-                addressData,
-                hierarchy,
-                shardId,
-                boundaryData
-            );
-
+            List<HistoryEntry> history = historyMode == HistoryMode.NONE
+                    ? List.of() : loadHistoryEntries(poi, historyMode);
+            int osmType = poi.osmType();
+            POIData poiData = new POIData(poi.id(), selected.lat(), selected.lon(),
+                    selected.type(), selected.subtype(), selected.names(), selected.address(),
+                    selected.hierarchy(), shardId, selected.boundary(), osmType,
+                    selected.validFrom(), selected.validTo(), selected.version(), history);
             pois.add(poiData);
         }
-
         return pois;
+    }
+
+    private LoadedState loadState(POI poi) {
+        return new LoadedState(poi.lat(), poi.lon(), poi.type(), poi.subtype(),
+                copyNames(poi.namesLength(), poi::names, poi::names),
+                copyAddress(poi.address()),
+                copyHierarchy(poi.hierarchyLength(), poi::hierarchy),
+                copyBoundary(poi.boundary()),
+                poi.validFrom(), poi.validTo(), poi.version());
+    }
+
+    private LoadedState loadState(PoiVersion poi) {
+        return new LoadedState(poi.lat(), poi.lon(), poi.type(), poi.subtype(),
+                copyNames(poi.namesLength(), poi::names, poi::names),
+                copyAddress(poi.address()),
+                copyHierarchy(poi.hierarchyLength(), poi::hierarchy),
+                copyBoundary(poi.boundary()),
+                poi.validFrom(), poi.validTo(), poi.version());
+    }
+
+    private List<HistoryEntry> loadHistoryEntries(POI poi, HistoryMode mode) {
+        List<HistoryEntry> entries = new ArrayList<>();
+        PoiVersion reusable = new PoiVersion();
+        for (int j = 0; j < poi.historyLength(); j++) {
+            poi.history(reusable, j);
+            entries.add(toHistoryEntry(reusable, mode));
+        }
+        entries.add(toHistoryEntry(poi, mode));
+        return entries;
+    }
+
+    private HistoryEntry toHistoryEntry(PoiVersion poi, HistoryMode mode) {
+        return new HistoryEntry(poi.validFrom(), poi.validTo(), poi.version(), poi.lat(), poi.lon(),
+                poi.type(), poi.subtype(),
+                toHistoryNames(copyNames(poi.namesLength(), poi::names, poi::names)),
+                toHistoryAddress(copyAddress(poi.address())),
+                List.of(),
+                mode == HistoryMode.FULL ? copyBoundary(poi.boundary()) : null);
+    }
+
+    private HistoryEntry toHistoryEntry(POI poi, HistoryMode mode) {
+        return new HistoryEntry(poi.validFrom(), poi.validTo(), poi.version(), poi.lat(), poi.lon(),
+                poi.type(), poi.subtype(),
+                toHistoryNames(copyNames(poi.namesLength(), poi::names, poi::names)),
+                toHistoryAddress(copyAddress(poi.address())),
+                List.of(),
+                mode == HistoryMode.FULL ? copyBoundary(poi.boundary()) : null);
+    }
+
+    private Map<String, String> copyNames(int length, java.util.function.IntFunction<Name> accessor,
+                                          java.util.function.BiFunction<Name, Integer, Name> ignored) {
+        Map<String, String> names = new HashMap<>();
+        for (int i = 0; i < length; i++) {
+            Name name = accessor.apply(i);
+            if (name != null && name.lang() != null && name.text() != null) {
+                names.put(name.lang(), name.text());
+            }
+        }
+        return names;
+    }
+
+    private AddressData copyAddress(Address address) {
+        if (address == null) return null;
+        String street = address.street();
+        String houseNumber = address.houseNumber();
+        String postcode = address.postcode();
+        String city = address.city();
+        String country = address.country();
+        if (street == null && houseNumber == null && postcode == null && city == null && country == null) {
+            return null;
+        }
+        return new AddressData(street, houseNumber, postcode, city, country);
+    }
+
+    private List<HierarchyData> copyHierarchy(int length, java.util.function.IntFunction<HierarchyItem> accessor) {
+        List<HierarchyData> hierarchy = new ArrayList<>(length);
+        for (int i = 0; i < length; i++) {
+            HierarchyItem item = accessor.apply(i);
+            if (item == null) continue;
+            hierarchy.add(new HierarchyData(item.level(),
+                    item.type() != null ? item.type() : "unknown",
+                    item.name() != null ? item.name() : "Unknown",
+                    item.code(), item.osmId()));
+        }
+        return hierarchy;
+    }
+
+    private EncodedGeometry copyBoundary(com.dedicatedcode.paikka.flatbuffers.Geometry boundary) {
+        if (boundary == null || boundary.dataLength() == 0) return null;
+        byte[] bytes = new byte[boundary.dataLength()];
+        ByteBuffer buffer = boundary.dataAsByteBuffer();
+        if (buffer != null) {
+            buffer.get(bytes);
+        } else {
+            for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) boundary.data(i);
+        }
+        return new EncodedGeometry((byte) boundary.format(), bytes);
+    }
+
+    private static boolean isActive(long validFrom, long validTo, long epoch) {
+        if (validFrom == 0 && validTo == 0) return true;
+        return validFrom <= epoch && (validTo == 0 || epoch < validTo);
+    }
+
+    private static List<HistoryEntry.HistoryName> toHistoryNames(Map<String, String> names) {
+        List<HistoryEntry.HistoryName> result = new ArrayList<>();
+        if (names != null) {
+            names.forEach((lang, text) -> result.add(new HistoryEntry.HistoryName(lang, text)));
+        }
+        return result;
+    }
+
+    private static HistoryEntry.HistoryAddress toHistoryAddress(AddressData address) {
+        if (address == null) return null;
+        return new HistoryEntry.HistoryAddress(address.street(), address.houseNumber(),
+                address.postcode(), address.city(), address.country());
+    }
+
+    private static List<POIWithDistance> dedupeByEntity(List<POIWithDistance> candidates) {
+        Map<EntityKey, POIWithDistance> unique = new LinkedHashMap<>();
+        for (POIWithDistance candidate : candidates) {
+            EntityKey key = new EntityKey(candidate.poi().osmType(), candidate.poi().id());
+            POIWithDistance existing = unique.get(key);
+            if (existing == null || candidate.distance() < existing.distance()) {
+                unique.put(key, candidate);
+            }
+        }
+        return new ArrayList<>(unique.values());
     }
 
     static List<POIWithDistance> findCandidatesWithinRadius(List<POIData> pois, double targetLat, double targetLon) {
@@ -502,22 +579,33 @@ public class ReverseGeocodingService {
         return Math.sqrt(latDistKm * latDistKm + lonDistKm * lonDistKm);
     }
 
-    private POIResponse convertPOIToResponse(POIData poi, double queryLat, double queryLon, String lang, BuildingService.BuildingLookupContext buildingContext) {
+    private POIResponse convertPOIToResponse(POIData poi, double queryLat, double queryLon, String lang,
+                                             Long epochSeconds, HistoryMode historyMode,
+                                             BuildingService.BuildingLookupContext buildingContext) {
         POIResponse response = new POIResponse();
 
         // Basic POI information
         response.setId(poi.id());
+        if (poi.osmType() != EntityKey.UNKNOWN) {
+            response.setOsmType(EntityKey.typeName(poi.osmType()));
+        }
         response.setLat(poi.lat());
         response.setLon(poi.lon());
         response.setType(poi.type());
         response.setSubtype(poi.subtype());
+        if (epochSeconds != null || historyMode != HistoryMode.NONE) {
+            response.setValidFrom(HistoryDateParser.formatNullableEpochSeconds(poi.validFrom()));
+            response.setValidTo(HistoryDateParser.formatNullableEpochSeconds(poi.validTo()));
+            response.setActive(isActive(poi.validFrom(), poi.validTo(),
+                    epochSeconds != null ? epochSeconds : System.currentTimeMillis() / 1000L));
+        }
 
         // Distance from query point
         double distance = calculateDistance(queryLat, queryLon, poi.lat(), poi.lon());
         response.setDistanceKm(Math.round(distance * 100.0) / 100.0);
 
         Map<String, String> poiNames = poi.names();
-        String displayName = null;
+        String displayName;
 
         logger.debug("POI {} has {} names", poi.id(), poiNames.size());
 
@@ -560,7 +648,8 @@ public class ReverseGeocodingService {
             logger.debug("Hierarchy: level={}, type={}, name={}, osmId={}, code={}",
                          item.level(), item.type(), item.name(), item.osmId(), item.code());
 
-            String geometryUrl = buildGeometryUrl(item.osmId());
+            String geometryUrl = buildGeometryUrl(item.osmId(),
+                    epochSeconds != null ? poi.validFrom() : null);
             hierarchy.add(new POIResponse.HierarchyItem(item.level(), item.type(), item.name(), item.code(), item.osmId(), geometryUrl));
         }
         response.setHierarchy(hierarchy);
@@ -579,19 +668,67 @@ public class ReverseGeocodingService {
             }
         }
 
-        if (response.getBoundary() == null && "building".equals(poi.type())) {
-            BuildingService.BuildingInfo buildingInfo = buildingService.getBuildingById(poi.id(), poi.shardId(), buildingContext);
+        if (response.getBoundary() == null && "building".equals(poi.type())
+                && (poi.osmType() == EntityKey.WAY || poi.osmType() == EntityKey.UNKNOWN)) {
+            BuildingService.BuildingInfo buildingInfo = buildingService.getBuildingById(poi.id(), poi.shardId(),
+                    epochSeconds, buildingContext);
             if (buildingInfo != null && buildingInfo.getGeometry() != null) {
                 response.setBoundary(GeometryHelper.convertJtsToGeoJson(buildingInfo.getGeometry()));
             }
         }
 
+        if (historyMode != HistoryMode.NONE && poi.history() != null && !poi.history().isEmpty()) {
+            int max = config.getQueryConfiguration().getHistoryMaxEntries();
+            List<HistoryEntry> mergedEntries = historyMode == HistoryMode.MERGED
+                    ? HistoryTimelineMerger.merge(poi.history(),
+                    config.getQueryConfiguration().getHistoryMergeThresholdSeconds())
+                    : poi.history();
+            boolean truncated = mergedEntries.size() > max;
+            List<HistoryEntry> entries = truncated
+                    ? mergedEntries.subList(mergedEntries.size() - max, mergedEntries.size())
+                    : mergedEntries;
+            List<POIResponse.HistoryEntryResponse> history = new ArrayList<>(entries.size());
+            for (HistoryEntry entry : entries) {
+                POIResponse.HistoryEntryResponse item = new POIResponse.HistoryEntryResponse();
+                item.setValidFrom(HistoryDateParser.formatNullableEpochSeconds(entry.validFrom()));
+                item.setValidTo(HistoryDateParser.formatNullableEpochSeconds(entry.validTo()));
+                item.setVersion(entry.version());
+                item.setType(entry.type());
+                item.setSubtype(entry.subtype());
+                item.setLat(entry.lat());
+                item.setLon(entry.lon());
+                Map<String, String> entryNames = new HashMap<>();
+                if (entry.names() != null) {
+                    for (HistoryEntry.HistoryName name : entry.names()) {
+                        if (name.lang() != null && name.text() != null) {
+                            entryNames.put(name.lang(), name.text());
+                        }
+                    }
+                }
+                item.setNames(entryNames);
+                if ((historyMode == HistoryMode.FULL || historyMode == HistoryMode.MERGED)
+                        && entry.address() != null) {
+                    Map<String, String> address = new HashMap<>();
+                    if (entry.address().street() != null) address.put("street", entry.address().street());
+                    if (entry.address().houseNumber() != null) address.put("house_number", entry.address().houseNumber());
+                    if (entry.address().postcode() != null) address.put("postcode", entry.address().postcode());
+                    if (entry.address().city() != null) address.put("city", entry.address().city());
+                    if (entry.address().country() != null) address.put("country", entry.address().country());
+                    if (!address.isEmpty()) item.setAddress(address);
+                }
+                history.add(item);
+            }
+            response.setHistory(history);
+            response.setHistoryTruncated(truncated);
+        }
+
         return response;
     }
 
-    private void enhanceWithBuildingInfo(POIResponse response, POIData poi,
+    private void enhanceWithBuildingInfo(POIResponse response, POIData poi, Long epochSeconds,
                                          BuildingService.BuildingLookupContext buildingContext) {
-        BuildingService.BuildingInfo buildingInfo = buildingService.getBuildingInfo(poi.lat(), poi.lon(), buildingContext);
+        BuildingService.BuildingInfo buildingInfo = buildingService.getBuildingInfo(poi.lat(), poi.lon(),
+                epochSeconds, buildingContext);
         if (buildingInfo != null) {
             // A POI inside a building keeps its own type/subtype (for example a shop
             // inside a commercial building). Building information is only used to fill
@@ -642,8 +779,21 @@ public class ReverseGeocodingService {
     }
 
     record POIData(long id, float lat, float lon, String type, String subtype, Map<String, String> names,
-                           AddressData address, List<HierarchyData> hierarchy, long shardId,
-                           EncodedGeometry boundary) {
+                   AddressData address, List<HierarchyData> hierarchy, long shardId,
+                   EncodedGeometry boundary, int osmType, long validFrom, long validTo,
+                   int version, List<HistoryEntry> history) {
+        POIData(long id, float lat, float lon, String type, String subtype, Map<String, String> names,
+                AddressData address, List<HierarchyData> hierarchy, long shardId,
+                EncodedGeometry boundary) {
+            this(id, lat, lon, type, subtype, names, address, hierarchy, shardId, boundary,
+                    EntityKey.UNKNOWN, 0, 0, 0, List.of());
+        }
+    }
+
+    private record LoadedState(float lat, float lon, String type, String subtype,
+                               Map<String, String> names, AddressData address,
+                               List<HierarchyData> hierarchy, EncodedGeometry boundary,
+                               long validFrom, long validTo, int version) {
     }
 
     record AddressData(String street, String houseNumber, String postcode, String city, String country) {
@@ -655,20 +805,20 @@ public class ReverseGeocodingService {
     record POIWithDistance(POIData poi, double distance) {
     }
 
-    /**
-     * Build the geometry URL using the configured base URL and current data version.
-     */
-    private String buildGeometryUrl(long osmId) {
+    private String buildGeometryUrl(long osmId, Long epochSeconds) {
         String baseUrl = config.getQueryConfiguration().getBaseUrl();
 
-        // Normalize base URL by removing trailing slash if present
         if (baseUrl != null && baseUrl.endsWith("/")) {
             baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
         } else if (baseUrl == null || baseUrl.isEmpty()) {
-            baseUrl = ""; // Default to empty string for relative path if no base URL is configured
+            baseUrl = "";
         }
 
-        return String.format("%s/api/v1/geometry/%s/%d", baseUrl, "latest", osmId);
+        String url = String.format("%s/api/v1/geometry/%s/%d", baseUrl, "latest", osmId);
+        if (epochSeconds != null) {
+            url += "?date=" + HistoryDateParser.formatEpochSeconds(epochSeconds);
+        }
+        return url;
     }
 
 }

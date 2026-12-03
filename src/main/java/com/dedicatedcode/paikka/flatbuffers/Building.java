@@ -2,10 +2,22 @@
 
 package com.dedicatedcode.paikka.flatbuffers;
 
-import java.nio.*;
-import java.lang.*;
-import java.util.*;
-import com.google.flatbuffers.*;
+import com.google.flatbuffers.BaseVector;
+import com.google.flatbuffers.BooleanVector;
+import com.google.flatbuffers.ByteVector;
+import com.google.flatbuffers.Constants;
+import com.google.flatbuffers.DoubleVector;
+import com.google.flatbuffers.FlatBufferBuilder;
+import com.google.flatbuffers.FloatVector;
+import com.google.flatbuffers.IntVector;
+import com.google.flatbuffers.LongVector;
+import com.google.flatbuffers.ShortVector;
+import com.google.flatbuffers.StringVector;
+import com.google.flatbuffers.Struct;
+import com.google.flatbuffers.Table;
+import com.google.flatbuffers.UnionVector;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 @SuppressWarnings("unused")
 public final class Building extends Table {
@@ -24,25 +36,47 @@ public final class Building extends Table {
   public ByteBuffer codeInByteBuffer(ByteBuffer _bb) { return __vector_in_bytebuffer(_bb, 8, 1); }
   public com.dedicatedcode.paikka.flatbuffers.Geometry geometry() { return geometry(new com.dedicatedcode.paikka.flatbuffers.Geometry()); }
   public com.dedicatedcode.paikka.flatbuffers.Geometry geometry(com.dedicatedcode.paikka.flatbuffers.Geometry obj) { int o = __offset(10); return o != 0 ? obj.__assign(__indirect(o + bb_pos), bb) : null; }
+  public long validFrom() { int o = __offset(12); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public long validTo() { int o = __offset(14); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public int version() { int o = __offset(16); return o != 0 ? bb.getInt(o + bb_pos) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.BuildingVersion history(int j) { return history(new com.dedicatedcode.paikka.flatbuffers.BuildingVersion(), j); }
+  public com.dedicatedcode.paikka.flatbuffers.BuildingVersion history(com.dedicatedcode.paikka.flatbuffers.BuildingVersion obj, int j) { int o = __offset(18); return o != 0 ? obj.__assign(__indirect(__vector(o) + j * 4), bb) : null; }
+  public int historyLength() { int o = __offset(18); return o != 0 ? __vector_len(o) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.BuildingVersion.Vector historyVector() { return historyVector(new com.dedicatedcode.paikka.flatbuffers.BuildingVersion.Vector()); }
+  public com.dedicatedcode.paikka.flatbuffers.BuildingVersion.Vector historyVector(com.dedicatedcode.paikka.flatbuffers.BuildingVersion.Vector obj) { int o = __offset(18); return o != 0 ? obj.__assign(__vector(o), 4, bb) : null; }
 
   public static int createBuilding(FlatBufferBuilder builder,
       long id,
       int nameOffset,
       int codeOffset,
-      int geometryOffset) {
-    builder.startTable(4);
+      int geometryOffset,
+      long validFrom,
+      long validTo,
+      int version,
+      int historyOffset) {
+    builder.startTable(8);
+    Building.addValidTo(builder, validTo);
+    Building.addValidFrom(builder, validFrom);
     Building.addId(builder, id);
+    Building.addHistory(builder, historyOffset);
+    Building.addVersion(builder, version);
     Building.addGeometry(builder, geometryOffset);
     Building.addCode(builder, codeOffset);
     Building.addName(builder, nameOffset);
     return Building.endBuilding(builder);
   }
 
-  public static void startBuilding(FlatBufferBuilder builder) { builder.startTable(4); }
+  public static void startBuilding(FlatBufferBuilder builder) { builder.startTable(8); }
   public static void addId(FlatBufferBuilder builder, long id) { builder.addLong(0, id, 0L); }
   public static void addName(FlatBufferBuilder builder, int nameOffset) { builder.addOffset(1, nameOffset, 0); }
   public static void addCode(FlatBufferBuilder builder, int codeOffset) { builder.addOffset(2, codeOffset, 0); }
   public static void addGeometry(FlatBufferBuilder builder, int geometryOffset) { builder.addOffset(3, geometryOffset, 0); }
+  public static void addValidFrom(FlatBufferBuilder builder, long validFrom) { builder.addLong(4, validFrom, 0L); }
+  public static void addValidTo(FlatBufferBuilder builder, long validTo) { builder.addLong(5, validTo, 0L); }
+  public static void addVersion(FlatBufferBuilder builder, int version) { builder.addInt(6, version, 0); }
+  public static void addHistory(FlatBufferBuilder builder, int historyOffset) { builder.addOffset(7, historyOffset, 0); }
+  public static int createHistoryVector(FlatBufferBuilder builder, int[] data) { builder.startVector(4, data.length, 4); for (int i = data.length - 1; i >= 0; i--) builder.addOffset(data[i]); return builder.endVector(); }
+  public static void startHistoryVector(FlatBufferBuilder builder, int numElems) { builder.startVector(4, numElems, 4); }
   public static int endBuilding(FlatBufferBuilder builder) {
     int o = builder.endTable();
     return o;

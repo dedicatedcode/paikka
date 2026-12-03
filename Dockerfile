@@ -29,11 +29,13 @@ COPY --chown=paikka:paikka target/*.jar $APP_HOME/app.jar
 COPY scripts/* $APP_HOME/
 
 RUN ln -s $APP_HOME/filter_osm.sh /usr/bin/prepare
+RUN ln -s $APP_HOME/filter_history.sh /usr/bin/prepare-history
 RUN ln -s $APP_HOME/filter_boundaries.sh /usr/bin/prepare-boundaries
 RUN ln -s $APP_HOME/import.sh /usr/bin/import
 RUN ln -s $APP_HOME/import-boundaries.sh /usr/bin/import-boundaries
 
 RUN chmod +x /usr/bin/prepare
+RUN chmod +x /usr/bin/prepare-history
 RUN chmod +x /usr/bin/prepare-boundaries
 RUN chmod +x /usr/bin/import
 RUN chmod +x /usr/bin/import-boundaries
@@ -68,6 +70,10 @@ if [ "$1" = "prepare" ]; then
     echo "Running script: $1"
     shift
     exec runuser -u paikka -- prepare "$@"
+elif [ "$1" = "prepare-history" ]; then
+    echo "Running script: $1"
+    shift
+    exec runuser -u paikka -- prepare-history "$@"
 elif [ "$1" = "prepare-boundaries" ]; then
     echo "Running script: $1"
     shift

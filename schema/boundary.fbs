@@ -24,6 +24,33 @@ table Boundary {
   mir_max_y: double;
 
   geometry: Geometry;
+
+  // Historical extension (appended fields keep old readers compatible)
+  valid_from: long;
+  valid_to: long;    // 0 = still active
+  version: int;
+  history: [BoundaryVersion];
+}
+
+table BoundaryVersion {
+  valid_from: long;
+  valid_to: long;
+  version: int;
+  level: int;
+  name: string;
+  code: string;
+
+  min_x: double;
+  min_y: double;
+  max_x: double;
+  max_y: double;
+
+  mir_min_x: double;
+  mir_min_y: double;
+  mir_max_x: double;
+  mir_max_y: double;
+
+  geometry: Geometry;
 }
 
 root_type Boundary;

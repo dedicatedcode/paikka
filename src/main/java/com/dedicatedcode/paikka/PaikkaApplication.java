@@ -62,6 +62,12 @@ public class PaikkaApplication implements CommandLineRunner {
 
         if (isImportMode || isBoundaryImportMode) {
             logger.info("Starting in import mode");
+            for (String arg : args) {
+                if ("--history".equals(arg)) {
+                    System.setProperty("paikka.import.history-enabled", "true");
+                    logger.info("Historical import mode enabled");
+                }
+            }
             app.setWebApplicationType(org.springframework.boot.WebApplicationType.NONE);
             System.setProperty("paikka.import-mode", "true");
             app.run(args);
@@ -190,6 +196,7 @@ public class PaikkaApplication implements CommandLineRunner {
 
         System.out.println("\nImport Mode Options:");
         System.out.println("  --import                  Enable standard import mode (required for data import)");
+        System.out.println("  --history                 Treat input as OSM history and store inline historical timelines");
         System.out.println("  --boundary-import         Enable boundary import mode");
         System.out.println("  --pbf-file <path>         Specify PBF file(s). Supports multiple formats:");
         System.out.println("                             • Comma-separated list: --pbf-file \"file1.pbf,file2.pbf\"");

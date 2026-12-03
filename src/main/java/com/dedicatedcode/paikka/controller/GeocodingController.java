@@ -20,6 +20,8 @@ import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.dto.POIResponse;
 import com.dedicatedcode.paikka.service.MetadataService;
 import com.dedicatedcode.paikka.service.ReverseGeocodingService;
+import com.dedicatedcode.paikka.service.history.HistoryDateParser;
+import com.dedicatedcode.paikka.service.history.HistoryMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -67,12 +69,15 @@ public class GeocodingController {
             @RequestParam(required = false) Double lat,
             @RequestParam(required = false) Double lon,
             @RequestParam(defaultValue = "en") String lang,
-            @RequestParam(required = false) Integer limit) {
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String date,
+            @RequestParam(required = false) String history) {
         
         // Determine effective limit
         int effectiveLimit = (limit != null) ? Math.min(limit, config.getQueryConfiguration().getMaxResults()) : config.getQueryConfiguration().getDefaultResults();
         
-        logger.debug("Reverse geocoding request: lat={}, lon={}, lang={}, limit={}", lat, lon, lang, effectiveLimit);
+        logger.debug("Reverse geocoding request: lat={}, lon={}, lang={}, limit={}, date={}, history={}",
+                lat, lon, lang, effectiveLimit, date, history);
 
         if (lat == null || lon == null) {
             Map<String, Object> error = new HashMap<>();
@@ -105,25 +110,57 @@ public class GeocodingController {
             error.put("error", "Invalid limit. Must be a positive integer.");
             return ResponseEntity.badRequest().body(error);
         }
-        
-        List<POIResponse> results = reverseGeocodingService.findNearbyPOIs(lat, lon, lang, effectiveLimit);
+
+        Long epochSeconds;
+        HistoryMode historyMode;
+        try {
+            epochSeconds = HistoryDateParser.parseEpochSeconds(date);
+            historyMode = history != null
+                    ? HistoryMode.parse(history)
+                    : config.getQueryConfiguration().getHistoryDefaultMode();
+        } catch (IllegalArgumentException e) {
+            Map<String, Object> error = new HashMap<>();
+            error.put("error", e.getMessage());
+            return ResponseEntity.badRequest().body(error);
+        }
+
+        if ((epochSeconds != null || historyMode != HistoryMode.NONE)
+                && !config.getQueryConfiguration().isHistoryEnabled()) {
+            Map<String, Object> error = new HashMap<>();
+            error.put("error", "Historical queries are disabled on this instance.");
+            return ResponseEntity.badRequest().body(error);
+        }
+        if (epochSeconds != null && !metadataService.isHistoryAvailable()) {
+            Map<String, Object> error = new HashMap<>();
+            error.put("error", "This dataset does not contain historical data.");
+            return ResponseEntity.badRequest().body(error);
+        }
+
+        List<POIResponse> results = reverseGeocodingService.findNearbyPOIs(
+                lat, lon, lang, effectiveLimit, epochSeconds, historyMode);
         
         Map<String, Object> response = new HashMap<>();
         response.put("results", results);
         response.put("count", results.size());
-        response.put("query", Map.of(
-            "lat", lat,
-            "lon", lon,
-            "lang", lang,
-            "limit", effectiveLimit
-        ));
+        Map<String, Object> query = new HashMap<>();
+        query.put("lat", lat);
+        query.put("lon", lon);
+        query.put("lang", lang);
+        query.put("limit", effectiveLimit);
+        if (epochSeconds != null) {
+            query.put("date", HistoryDateParser.formatEpochSeconds(epochSeconds));
+        }
+        if (historyMode != HistoryMode.NONE) {
+            query.put("history", historyMode.name().toLowerCase(java.util.Locale.ROOT));
+        }
+        response.put("query", query);
         Map<String, Object> metadata = metadataService.getMetadata();
         response.put("metadata", metadata);
         response.put("dataSources", Map.of("OpenStreetMap", "https://openstreetmap.org/copyright"));
 
         return ResponseEntity.ok()
             .header("X-Result-Count", String.valueOf(results.size()))
-            .header("Cache-Control", "max-age=86400")
+            .header("Cache-Control", epochSeconds == null ? "max-age=86400" : "max-age=3600")
             .body(response);
     }
     

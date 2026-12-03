@@ -9,6 +9,21 @@ table Building {
     name: string;      // building type (residential, commercial, etc.)
     code: string;      // always "building"
     geometry: Geometry;
+
+    // Historical extension (appended fields keep old readers compatible)
+    valid_from: long;
+    valid_to: long;    // 0 = still active
+    version: int;
+    history: [BuildingVersion];
+}
+
+table BuildingVersion {
+    valid_from: long;
+    valid_to: long;
+    version: int;
+    name: string;
+    code: string;
+    geometry: Geometry;
 }
 
 table BuildingList {

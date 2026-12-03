@@ -24,6 +24,9 @@ import com.dedicatedcode.paikka.service.S2Geometry;
 import com.dedicatedcode.paikka.service.S2Helper;
 import com.dedicatedcode.paikka.service.geometry.EncodedGeometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
+import com.dedicatedcode.paikka.service.history.EntityKey;
+import com.dedicatedcode.paikka.service.history.HistoryEntry;
+import com.dedicatedcode.paikka.service.history.HistorySignificance;
 import com.dedicatedcode.paikka.service.importer.ImportStatistics.Kind;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -68,6 +71,7 @@ public class ImportService {
 
     private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
     private static final int POI_EMIT_BATCH_SIZE = 2000;
+    private static final int HISTORY_MAGIC = 0x50414948; // "PAIH"
     private final S2Helper s2Helper;
     private final GeometrySimplificationService geometrySimplificationService;
     private final PaikkaConfiguration config;
@@ -79,6 +83,10 @@ public class ImportService {
 
     private final AtomicLong sequence = new AtomicLong(0);
     private final AtomicLong buildingSequence = new AtomicLong(0);
+    private RocksIterator historicalNodeIterator;
+    private RocksIterator historicalWayIterator;
+    private RocksIterator historicalNodeTimelineIterator;
+    private RocksIterator historicalWayTimelineIterator;
 
     public ImportService(S2Helper s2Helper, GeometrySimplificationService geometrySimplificationService, PaikkaConfiguration config, @Value("${paikka.version:1.0.0}") String version) {
         this.s2Helper = s2Helper;
@@ -103,11 +111,17 @@ public class ImportService {
         importData(pbfFilePaths, dataDir, null);
     }
 
-    public void importData(List<String> pbfFilePaths, String dataDir, String scratchDir) throws Exception {
+    public void importData(List<String> pbfFilePaths, String dataDir, String scratchDir) {
         long totalStartTime = System.currentTimeMillis();
         printHeader(pbfFilePaths, dataDir);
 
         List<Path> pbfPaths = pbfFilePaths.stream().map(Paths::get).toList();
+        if (!config.getImportConfiguration().isHistoryEnabled()
+                && pbfPaths.stream().anyMatch(this::looksLikeHistoryInput)) {
+            throw new IllegalArgumentException(
+                    "Historical input files (.osh.pbf or names containing 'history') require --history. "
+                            + "Use a modern planet-latest.osm.pbf for modern-only imports.");
+        }
         Path dataDirectory = Paths.get(dataDir);
         Path tmpDirectory = (scratchDir == null || scratchDir.isBlank())
                 ? dataDirectory.resolve("tmp")
@@ -131,6 +145,10 @@ public class ImportService {
         Path neededNodesDbPath = tmpDirectory.resolve("needed_nodes");
         Path relIndexDbPath = tmpDirectory.resolve("rel_index");
         Path poiIndexDbPath = tmpDirectory.resolve("poi_index");
+        Path poiVersionDbPath = tmpDirectory.resolve("poi_version_index");
+        Path wayVersionDbPath = tmpDirectory.resolve("way_version_index");
+        Path relVersionDbPath = tmpDirectory.resolve("rel_version_index");
+        Path nodeVersionDbPath = tmpDirectory.resolve("node_version_cache");
 
         cleanupDatabase(shardsDbPath);
         cleanupDatabase(boundariesDbPath);
@@ -145,13 +163,17 @@ public class ImportService {
         cleanupDatabase(relIndexDbPath);
         cleanupDatabase(poiIndexDbPath);
         cleanupDatabase(appendDbPath);
+        cleanupDatabase(poiVersionDbPath);
+        cleanupDatabase(wayVersionDbPath);
+        cleanupDatabase(relVersionDbPath);
+        cleanupDatabase(nodeVersionDbPath);
 
         RocksDB.loadLibrary();
         ImportStatistics stats = new ImportStatistics();
         stats.startProgressReporter();
+        RuntimeException importFailure = null;
 
-        try (Cache sharedCache = new LRUCache(2 * 1024 * 1024 * 1024L)) {
-            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
+        try (Cache sharedCache = new LRUCache(2 * 1024 * 1024 * 1024L)) {            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
                     .setBlockCache(sharedCache)
                     .setBlockSize(64 * 1024)
                     .setEnableIndexCompression(true)
@@ -219,47 +241,58 @@ public class ImportService {
                  RocksDB neededNodesDb = RocksDB.open(neededNodesOpts, neededNodesDbPath.toString());
                  RocksDB relIndexDb = RocksDB.open(wayIndexOpts, relIndexDbPath.toString());
                  RocksDB poiIndexDb = RocksDB.open(poiIndexOpts, poiIndexDbPath.toString());
-                 RocksDB appendDb = RocksDB.open(appendOpts, appendDbPath.toString())) {
+                 RocksDB appendDb = RocksDB.open(appendOpts, appendDbPath.toString());
+                 RocksDB poiVersionDb = RocksDB.open(poiIndexOpts, poiVersionDbPath.toString());
+                 RocksDB wayVersionDb = RocksDB.open(wayIndexOpts, wayVersionDbPath.toString());
+                 RocksDB relVersionDb = RocksDB.open(wayIndexOpts, relVersionDbPath.toString());
+                 RocksDB nodeVersionDb = RocksDB.open(nodeOpts, nodeVersionDbPath.toString())) {
 
-                // PASS 1: Discovery & Indexing
-                stats.printPhaseHeader("PASS 1: Discovery & Indexing");
-                long pass1Start = System.currentTimeMillis();
-                stats.setCurrentPhase(1, "1.1.1: Discovery & Indexing");
-                for (Path pbfFile : pbfPaths) {
-                    pass1DiscoveryAndIndexing(pbfFile, wayIndexDb, neededBoundaryWaysDb, neededNodesDb, relIndexDb, poiIndexDb, stats);
+                if (config.getImportConfiguration().isHistoryEnabled()) {
+                    runHistoricalImport(pbfPaths, shardsDb, boundariesDb, buildingsDb, appendBuildingDb,
+                                        gridIndexDb, neededBoundaryWaysDb,
+                                        neededNodesDb, poiIndexDb, appendDb, poiVersionDb, wayVersionDb,
+                                        relVersionDb, nodeVersionDb, stats);
+                } else {
+                    // PASS 1: Discovery & Indexing
+                    stats.printPhaseHeader("PASS 1: Discovery & Indexing");
+                    long pass1Start = System.currentTimeMillis();
+                    stats.setCurrentPhase(1, "1.1.1: Discovery & Indexing");
+                    for (Path pbfFile : pbfPaths) {
+                        pass1DiscoveryAndIndexing(pbfFile, wayIndexDb, neededBoundaryWaysDb, neededNodesDb, relIndexDb, poiIndexDb, stats);
+                    }
+                    stats.setCurrentPhase(2, "1.1.2: Indexing boundary member ways");
+                    for (Path pbfFile : pbfPaths) {
+                        indexBoundaryMemberWays(pbfFile, neededBoundaryWaysDb, wayIndexDb, neededNodesDb, stats);
+                    }
+                    stats.printPhaseSummary("PASS 1", pass1Start);
+
+                    // PASS 2: Nodes Cache, Boundaries, POIs
+                    stats.printPhaseHeader("PASS 2: Nodes Cache, Boundaries, POIs");
+                    long pass2Start = System.currentTimeMillis();
+                    stats.setCurrentPhase(3, "1.2: Caching node coordinates");
+                    for (Path pbfFile : pbfPaths) {
+                        cacheNeededNodeCoordinates(pbfFile, neededNodesDb, nodeCache, stats);
+                    }
+
+                    stats.setCurrentPhase(4, "1.3: Processing administrative boundaries");
+                    processAdministrativeBoundariesFromIndex(relIndexDb, nodeCache, wayIndexDb, gridIndexDb, boundariesDb, stats);
+
+                    stats.setCurrentPhase(5, "1.4: Processing building boundaries");
+                    processBuildingBoundariesFromIndex(poiIndexDb, nodeCache, wayIndexDb, buildingGridIndexDb, appendBuildingDb, stats);
+
+                    pass2PoiShardingFromIndex(nodeCache, wayIndexDb, appendDb, boundariesDb, poiIndexDb, gridIndexDb, stats);
+
+                    stats.setCurrentPhase(8, "2.2: Compacting POIs");
+                    compactShards(appendDb, shardsDb, stats);
+                    stats.setCurrentPhase(9, "2.3: Compacting Buildings");
+                    compactBuildingShards(appendBuildingDb, buildingsDb, stats);
+                    stats.stop();
+                    stats.printPhaseSummary("PASS 2", pass2Start);
+
+                    shardsDb.compactRange();
+                    boundariesDb.compactRange();
+                    buildingsDb.compactRange();
                 }
-                stats.setCurrentPhase(2, "1.1.2: Indexing boundary member ways");
-                for (Path pbfFile : pbfPaths) {
-                    indexBoundaryMemberWays(pbfFile, neededBoundaryWaysDb, wayIndexDb, neededNodesDb, stats);
-                }
-                stats.printPhaseSummary("PASS 1", pass1Start);
-
-                // PASS 2: Nodes Cache, Boundaries, POIs
-                stats.printPhaseHeader("PASS 2: Nodes Cache, Boundaries, POIs");
-                long pass2Start = System.currentTimeMillis();
-                stats.setCurrentPhase(3, "1.2: Caching node coordinates");
-                for (Path pbfFile : pbfPaths) {
-                    cacheNeededNodeCoordinates(pbfFile, neededNodesDb, nodeCache, stats);
-                }
-
-                stats.setCurrentPhase(4, "1.3: Processing administrative boundaries");
-                processAdministrativeBoundariesFromIndex(relIndexDb, nodeCache, wayIndexDb, gridIndexDb, boundariesDb, stats);
-
-                stats.setCurrentPhase(5, "1.4: Processing building boundaries");
-                processBuildingBoundariesFromIndex(poiIndexDb, nodeCache, wayIndexDb, buildingGridIndexDb, appendBuildingDb, stats);
-
-                pass2PoiShardingFromIndex(nodeCache, wayIndexDb, appendDb, boundariesDb, poiIndexDb, gridIndexDb, stats);
-
-                stats.setCurrentPhase(8, "2.2: Compacting POIs");
-                compactShards(appendDb, shardsDb, stats);
-                stats.setCurrentPhase(9, "2.3: Compacting Buildings");
-                compactBuildingShards(appendBuildingDb, buildingsDb, stats);
-                stats.stop();
-                stats.printPhaseSummary("PASS 2", pass2Start);
-
-                shardsDb.compactRange();
-                boundariesDb.compactRange();
-                buildingsDb.compactRange();
 
                 stats.setTotalTime(System.currentTimeMillis() - totalStartTime);
 
@@ -277,7 +310,11 @@ public class ImportService {
                                   neededNodesDbPath,
                                   relIndexDbPath,
                                   poiIndexDbPath,
-                                  appendDbPath);
+                                  appendDbPath,
+                                  poiVersionDbPath,
+                                  wayVersionDbPath,
+                                  relVersionDbPath,
+                                  nodeVersionDbPath);
 
                 shardsDb.flush(new FlushOptions().setWaitForFlush(true));
                 boundariesDb.flush(new FlushOptions().setWaitForFlush(true));
@@ -287,8 +324,10 @@ public class ImportService {
             } catch (Exception e) {
                 stats.stop();
                 stats.printError("IMPORT FAILED: " + e.getMessage());
+                e.printStackTrace();
                 stats.recordError(ImportStatistics.Stage.OVERALL, Kind.OVERALL, null, "fatal", e);
                 stats.printOutcomeAndErrors();
+                importFailure = new RuntimeException("Import failed: " + e.getMessage(), e);
             }
             try {
                 cleanupDatabase(tmpDirectory);
@@ -298,6 +337,1104 @@ public class ImportService {
                 stats.recordError(ImportStatistics.Stage.OVERALL, Kind.STORE, null, "cleanup-tmp-db", e);
             }
         }
+        if (importFailure != null) {
+            throw importFailure;
+        }
+    }
+
+    private void runHistoricalImport(List<Path> pbfPaths,
+                                     RocksDB shardsDb,
+                                     RocksDB boundariesDb,
+                                     RocksDB buildingsDb,
+                                     RocksDB appendBuildingDb,
+                                     RocksDB gridIndexDb,
+                                     RocksDB neededBoundaryWaysDb,
+                                     RocksDB neededNodesDb,
+                                     RocksDB poiIndexDb,
+                                     RocksDB appendDb,
+                                     RocksDB poiVersionDb,
+                                     RocksDB wayVersionDb,
+                                     RocksDB relVersionDb,
+                                     RocksDB nodeVersionDb,
+                                     ImportStatistics stats) throws Exception {
+        stats.printPhaseHeader("PASS 1: Historical Discovery & Version Indexing");
+        long pass1Start = System.currentTimeMillis();
+        stats.setCurrentPhase(1, "1.1.1: Historical discovery & version indexing");
+        for (Path pbfFile : pbfPaths) {
+            pass1Historical(pbfFile, neededBoundaryWaysDb, neededNodesDb, relVersionDb, poiVersionDb, stats);
+        }
+        stats.setCurrentPhase(2, "1.1.2: Indexing historical boundary member ways");
+        for (Path pbfFile : pbfPaths) {
+            indexBoundaryMemberWaysHistorical(pbfFile, neededBoundaryWaysDb, wayVersionDb, neededNodesDb, stats);
+        }
+        stats.printPhaseSummary("PASS 1", pass1Start);
+
+        stats.printPhaseHeader("PASS 2: Historical Nodes, Timelines, Boundaries & POIs");
+        long pass2Start = System.currentTimeMillis();
+        stats.setCurrentPhase(3, "1.2: Caching versioned node coordinates");
+        for (Path pbfFile : pbfPaths) {
+            cacheNeededNodeCoordinatesHistorical(pbfFile, neededNodesDb, nodeVersionDb, stats);
+        }
+
+        stats.setCurrentPhase(4, "1.2b: Grouping historical POI/building versions");
+        stats.setQueueCapacity(0);
+        stats.resetQueueItems();
+        historicalNodeIterator = nodeVersionDb.newIterator();
+        historicalWayIterator = wayVersionDb.newIterator();
+        historicalNodeTimelineIterator = nodeVersionDb.newIterator();
+        historicalWayTimelineIterator = wayVersionDb.newIterator();
+        try {
+            groupHistoricalVersions(poiVersionDb, nodeVersionDb, poiIndexDb, stats);
+
+            stats.setCurrentPhase(5, "1.3: Processing historical administrative boundaries");
+            processAdministrativeBoundariesHistorical(relVersionDb, nodeVersionDb, wayVersionDb, gridIndexDb, boundariesDb, stats);
+
+            stats.setCurrentPhase(6, "1.4: Processing historical building boundaries");
+            processBuildingBoundariesHistorical(poiIndexDb, appendBuildingDb, stats);
+
+            stats.setCurrentPhase(7, "2.1: Processing historical POIs & sharding");
+            pass2PoiShardingHistorical(appendDb, boundariesDb, poiIndexDb, gridIndexDb, stats);
+
+            stats.setCurrentPhase(8, "2.2: Compacting historical POIs");
+            compactShards(appendDb, shardsDb, stats);
+            stats.setCurrentPhase(9, "2.3: Compacting historical Buildings");
+            compactBuildingShards(appendBuildingDb, buildingsDb, stats);
+        } finally {
+            if (historicalNodeIterator != null) {
+                historicalNodeIterator.close();
+                historicalNodeIterator = null;
+            }
+            if (historicalWayIterator != null) {
+                historicalWayIterator.close();
+                historicalWayIterator = null;
+            }
+            if (historicalNodeTimelineIterator != null) {
+                historicalNodeTimelineIterator.close();
+                historicalNodeTimelineIterator = null;
+            }
+            if (historicalWayTimelineIterator != null) {
+                historicalWayTimelineIterator.close();
+                historicalWayTimelineIterator = null;
+            }
+        }
+        stats.stop();
+        stats.printPhaseSummary("PASS 2", pass2Start);
+
+        shardsDb.compactRange();
+        boundariesDb.compactRange();
+        buildingsDb.compactRange();
+    }
+
+    private void pass1Historical(Path pbfFile,
+                                 RocksDB neededBoundaryWaysDb,
+                                 RocksDB neededNodesDb,
+                                 RocksDB relVersionDb,
+                                 RocksDB poiVersionDb,
+                                 ImportStatistics stats) throws Exception {
+        final byte[] ONE = new byte[]{1};
+        try (RocksBatchWriter boundaryWayWriter = new RocksBatchWriter(neededBoundaryWaysDb, 10_000, stats);
+             RocksBatchWriter neededWriter = new RocksBatchWriter(neededNodesDb, 500_000, stats);
+             RocksBatchWriter relWriter = new RocksBatchWriter(relVersionDb, 2_000, stats);
+             RocksBatchWriter poiWriter = new RocksBatchWriter(poiVersionDb, 20_000, stats)) {
+
+            withPbfIterator(pbfFile, true, iterator -> {
+                EntityType lastType = null;
+                long lastId = Long.MIN_VALUE;
+                boolean lastCandidate = false;
+
+                while (iterator.hasNext()) {
+                    EntityContainer container = iterator.next();
+                    stats.incrementEntitiesRead();
+                    EntityType type = container.getType();
+                    try {
+                        OsmEntity entity = container.getEntity();
+                        long id = entity.getId();
+                        if (type != lastType || id != lastId) {
+                            lastType = type;
+                            lastId = id;
+                            lastCandidate = false;
+                        }
+                        boolean visible = isVisible(entity);
+                        long timestamp = entityTimestampSeconds(entity);
+                        int version = entityVersion(entity);
+
+                        if (type == EntityType.Node) {
+                            OsmNode node = (OsmNode) entity;
+                            boolean candidate = visible && (isPoi(node) || hasAddressTags(node));
+                            if (candidate || lastCandidate) {
+                                PoiVersionRec rec = new PoiVersionRec();
+                                rec.timestamp = timestamp;
+                                rec.version = version;
+                                rec.visible = visible;
+                                rec.candidate = candidate;
+                                if (candidate) {
+                                    rec.lat = node.getLatitude();
+                                    rec.lon = node.getLongitude();
+                                    rec.rec = buildPoiIndexRecFromEntity(node);
+                                    stats.incrementNodesFound();
+                                    if (hasAddressTags(node)) stats.incrementAddressNodesFound();
+                                }
+                                poiWriter.put(buildVersionedKey((byte) 'N', id, timestamp, version),
+                                        encodePoiVersionRec(rec));
+                            }
+                            lastCandidate = candidate;
+                        } else if (type == EntityType.Way) {
+                            OsmWay way = (OsmWay) entity;
+                            boolean candidate = visible && isPoi(way);
+                            if (candidate || lastCandidate) {
+                                PoiVersionRec rec = new PoiVersionRec();
+                                rec.timestamp = timestamp;
+                                rec.version = version;
+                                rec.visible = visible;
+                                rec.candidate = candidate;
+                                if (candidate) {
+                                    int n = way.getNumberOfNodes();
+                                    long[] nodeIds = new long[n];
+                                    for (int j = 0; j < n; j++) {
+                                        long nid = way.getNodeId(j);
+                                        nodeIds[j] = nid;
+                                        neededWriter.put(s2Helper.longToByteArray(nid), ONE);
+                                    }
+                                    rec.nodeIds = nodeIds;
+                                    rec.rec = buildPoiIndexRecFromEntity(way);
+                                    if ("building".equals(rec.rec.type)) {
+                                        stats.incrementBuildingsFound();
+                                    }
+                                    stats.incrementWaysProcessed();
+                                }
+                                poiWriter.put(buildVersionedKey((byte) 'W', id, timestamp, version),
+                                        encodePoiVersionRec(rec));
+                            }
+                            lastCandidate = candidate;
+                        } else if (type == EntityType.Relation) {
+                            OsmRelation relation = (OsmRelation) entity;
+                            boolean candidate = visible && isAdministrativeBoundary(relation);
+                            if (candidate || lastCandidate) {
+                                RelVersionRec rec = new RelVersionRec();
+                                rec.timestamp = timestamp;
+                                rec.version = version;
+                                rec.visible = visible;
+                                rec.candidate = candidate;
+                                if (candidate) {
+                                    rec.rec = buildRelRec(relation);
+                                    stats.incrementRelationsFound();
+                                    for (long wid : rec.rec.outer) {
+                                        boundaryWayWriter.put(s2Helper.longToByteArray(wid), ONE);
+                                    }
+                                    for (long wid : rec.rec.inner) {
+                                        boundaryWayWriter.put(s2Helper.longToByteArray(wid), ONE);
+                                    }
+                                }
+                                relWriter.put(buildEntityVersionKey(id, timestamp),
+                                        encodeRelVersionRec(rec));
+                            }
+                            lastCandidate = candidate;
+                        }
+                    } catch (Exception e) {
+                        stats.recordError(ImportStatistics.Stage.SCAN_PBF_STRUCTURE, Kind.STORE,
+                                safeEntityId(container), "pass1-history-indexing", e);
+                    }
+                }
+            });
+
+            boundaryWayWriter.flush();
+            neededWriter.flush();
+            relWriter.flush();
+            poiWriter.flush();
+        }
+    }
+
+    private void indexBoundaryMemberWaysHistorical(Path pbfFile,
+                                                   RocksDB neededBoundaryWaysDb,
+                                                   RocksDB wayVersionDb,
+                                                   RocksDB neededNodesDb,
+                                                   ImportStatistics stats) throws Exception {
+        final byte[] ONE = new byte[]{1};
+        try (RocksBatchWriter wayWriter = new RocksBatchWriter(wayVersionDb, 10_000, stats);
+             RocksBatchWriter neededWriter = new RocksBatchWriter(neededNodesDb, 500_000, stats)) {
+            withPbfIterator(pbfFile, true, iterator -> {
+                while (iterator.hasNext()) {
+                    EntityContainer container = iterator.next();
+                    stats.incrementBoundaryPhaseEntitiesRead();
+                    if (container.getType() != EntityType.Way) continue;
+                    OsmWay way = (OsmWay) container.getEntity();
+                    byte[] wayKey = s2Helper.longToByteArray(way.getId());
+                    if (neededBoundaryWaysDb.get(wayKey) == null) continue;
+
+                    long timestamp = entityTimestampSeconds(way);
+                    boolean visible = isVisible(way);
+                    WayVersionRec rec = new WayVersionRec();
+                    rec.timestamp = timestamp;
+                    rec.version = entityVersion(way);
+                    rec.visible = visible;
+                    if (visible) {
+                        int n = way.getNumberOfNodes();
+                        long[] nodeIds = new long[n];
+                        for (int j = 0; j < n; j++) {
+                            long nid = way.getNodeId(j);
+                            nodeIds[j] = nid;
+                            neededWriter.put(s2Helper.longToByteArray(nid), ONE);
+                        }
+                        rec.nodeIds = nodeIds;
+                        stats.incrementBoundaryWaysProcessed();
+                    }
+                    byte[] key = new byte[16];
+                    ByteBuffer.wrap(key).putLong(way.getId()).putLong(timestamp);
+                    wayWriter.put(key, encodeWayVersionRec(rec));
+                }
+            });
+            wayWriter.flush();
+            neededWriter.flush();
+        }
+    }
+
+    private void cacheNeededNodeCoordinatesHistorical(Path pbfFile,
+                                                      RocksDB neededNodesDb,
+                                                      RocksDB nodeVersionDb,
+                                                      ImportStatistics stats) throws Exception {
+        final int BATCH_SIZE = 50_000;
+        int numProcessors = Math.max(1, config.getImportConfiguration().getThreads());
+        int queueBatches = Math.max(2, numProcessors * 2);
+        BlockingQueue<List<OsmNode>> nodeBatchQueue = new LinkedBlockingQueue<>(queueBatches);
+        stats.setQueueCapacity((long) queueBatches * BATCH_SIZE);
+        stats.resetQueueItems();
+        CountDownLatch latch = new CountDownLatch(numProcessors);
+
+        try (ExecutorService executor = createExecutorService(numProcessors)) {
+            Thread reader = Thread.ofVirtual().start(() -> {
+                List<OsmNode> buf = new ArrayList<>(BATCH_SIZE);
+                try {
+                    withPbfIterator(pbfFile, true, iterator -> {
+                        while (iterator.hasNext()) {
+                            EntityContainer c = iterator.next();
+                            if (c.getType() == EntityType.Node) {
+                                buf.add((OsmNode) c.getEntity());
+                                if (buf.size() >= BATCH_SIZE) {
+                                    nodeBatchQueue.put(new ArrayList<>(buf));
+                                    stats.addQueueItems(buf.size());
+                                    buf.clear();
+                                }
+                            }
+                        }
+                        if (!buf.isEmpty()) {
+                            nodeBatchQueue.put(new ArrayList<>(buf));
+                            stats.addQueueItems(buf.size());
+                        }
+                    });
+                } catch (Exception e) {
+                    stats.recordError(ImportStatistics.Stage.CACHING_NODE_COORDINATES, Kind.READ, null, "node-version-cache-reader", e);
+                } finally {
+                    for (int i = 0; i < numProcessors; i++) {
+                        try {
+                            nodeBatchQueue.put(Collections.emptyList());
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            });
+
+            for (int i = 0; i < numProcessors; i++) {
+                executor.submit(() -> {
+                    stats.incrementActiveThreads();
+                    final ThreadLocal<RocksBatchWriter> writerLocal = ThreadLocal.withInitial(
+                            () -> new RocksBatchWriter(nodeVersionDb, 50_000, stats));
+                    final ThreadLocal<List<byte[]>> keysListLocal = ThreadLocal.withInitial(ArrayList::new);
+                    try {
+                        while (true) {
+                            List<OsmNode> nodes = nodeBatchQueue.take();
+                            stats.addQueueItems(-nodes.size());
+                            if (nodes.isEmpty()) break;
+
+                            List<byte[]> keys = keysListLocal.get();
+                            keys.clear();
+                            for (OsmNode n : nodes) {
+                                keys.add(s2Helper.longToByteArray(n.getId()));
+                            }
+                            List<byte[]> presence = neededNodesDb.multiGetAsList(keys);
+                            RocksBatchWriter writer = writerLocal.get();
+
+                            for (int idx = 0; idx < nodes.size(); idx++) {
+                                if (presence.get(idx) == null) continue;
+                                OsmNode n = nodes.get(idx);
+                                long timestamp = entityTimestampSeconds(n);
+                                byte[] key = new byte[16];
+                                ByteBuffer.wrap(key).putLong(n.getId()).putLong(timestamp);
+                                NodeVersionRec rec = new NodeVersionRec();
+                                rec.timestamp = timestamp;
+                                rec.version = entityVersion(n);
+                                rec.visible = isVisible(n);
+                                if (rec.visible) {
+                                    rec.lat = n.getLatitude();
+                                    rec.lon = n.getLongitude();
+                                }
+                                writer.put(key, encodeNodeVersionRec(rec));
+                                stats.incrementNodesCached();
+                            }
+                        }
+                        writerLocal.get().flush();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } catch (RocksDBException e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        try {
+                            writerLocal.get().close();
+                        } catch (Exception e) {
+                            stats.recordError(ImportStatistics.Stage.CACHING_NODE_COORDINATES, Kind.STORE, null, "node-version-cache-writer-close", e);
+                        }
+                        writerLocal.remove();
+                        keysListLocal.remove();
+                        stats.decrementActiveThreads();
+                        latch.countDown();
+                    }
+                });
+            }
+
+            latch.await();
+            reader.join();
+        }
+    }
+
+    private void groupHistoricalVersions(RocksDB poiVersionDb,
+                                         RocksDB nodeVersionDb,
+                                         RocksDB poiIndexDb,
+                                         ImportStatistics stats) throws Exception {
+        stats.incrementActiveThreads();
+        try (RocksBatchWriter indexWriter = new RocksBatchWriter(poiIndexDb, 2_000, stats);
+             RocksIterator it = poiVersionDb.newIterator()) {
+            it.seekToFirst();
+            byte currentKind = 0;
+            long currentId = Long.MIN_VALUE;
+            List<PoiVersionRec> versions = new ArrayList<>();
+            while (it.isValid()) {
+                byte[] key = it.key();
+                byte kind = key[0];
+                long id = bytesToLong(key, 1);
+                if (kind != currentKind || id != currentId) {
+                    if (!versions.isEmpty()) {
+                        buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
+                        stats.incrementHistoryGroupsProcessed();
+                        versions.clear();
+                    }
+                    currentKind = kind;
+                    currentId = id;
+                }
+                stats.incrementHistoryVersionsRead();
+                versions.add(decodePoiVersionRec(it.value(), kind, id, bytesToLong(key, 9)));
+                it.next();
+            }
+            if (!versions.isEmpty()) {
+                buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
+                stats.incrementHistoryGroupsProcessed();
+            }
+            indexWriter.flush();
+        } finally {
+            stats.decrementActiveThreads();
+        }
+    }
+
+    private void buildAndStorePoiTimeline(byte kind,
+                                          long id,
+                                          List<PoiVersionRec> versions,
+                                          RocksDB nodeVersionDb,
+                                          RocksBatchWriter indexWriter) throws Exception {
+        versions.sort(Comparator.comparingLong((PoiVersionRec v) -> v.timestamp)
+                .thenComparingInt(v -> v.version));
+        Map<Long, PoiVersionRec> events = new java.util.TreeMap<>();
+        for (int i = 0; i < versions.size(); i++) {
+            PoiVersionRec version = versions.get(i);
+            long nextTimestamp = i + 1 < versions.size() ? versions.get(i + 1).timestamp : Long.MAX_VALUE;
+            events.put(version.timestamp, version);
+
+            // Building/way geometry can change when one of its nodes changes even
+            // if the way itself was not edited. Add those events for building ways.
+            if (version.visible && version.candidate && version.nodeIds != null
+                    && version.rec != null && "building".equals(version.rec.type)) {
+                for (long nodeId : version.nodeIds) {
+                    for (long nodeTimestamp : nodeVersionTimestamps(nodeId, version.timestamp, nextTimestamp, nodeVersionDb)) {
+                        events.putIfAbsent(nodeTimestamp, version);
+                    }
+                }
+            }
+        }
+
+        List<HistoryEntry> timeline = new ArrayList<>();
+        HistoryEntry current = null;
+
+        for (Map.Entry<Long, PoiVersionRec> event : events.entrySet()) {
+            long timestamp = event.getKey();
+            PoiVersionRec version = event.getValue();
+            if (!version.visible || !version.candidate) {
+                if (current != null) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = null;
+                }
+                continue;
+            }
+
+            ResolvedPoiState state = buildHistoricalPoiState(version, timestamp, nodeVersionDb);
+            if (state == null) {
+                if (current != null) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = null;
+                }
+                continue;
+            }
+
+            HistoryEntry next = new HistoryEntry(timestamp, 0L, version.version,
+                    state.lat, state.lon, state.type, state.subtype, state.names,
+                    state.address, List.of(), state.geometry);
+
+            if (current == null) {
+                current = next;
+            } else if (isSignificantPoiChange(current, next)) {
+                timeline.add(current.withValidity(current.validFrom(), timestamp));
+                current = next;
+            }
+            // Identical/minor edits keep the existing open interval.
+        }
+        if (current != null) {
+            timeline.add(current);
+        }
+        if (timeline.isEmpty()) {
+            return;
+        }
+
+        int maxEntries = config.getImportConfiguration().getHistoryMaxEntries();
+        if (maxEntries > 0 && timeline.size() > maxEntries) {
+            timeline = new ArrayList<>(timeline.subList(timeline.size() - maxEntries, timeline.size()));
+        }
+
+        HistoryEntry last = timeline.getLast();
+        PoiIndexRec rec = new PoiIndexRec();
+        rec.kind = kind;
+        rec.id = id;
+        rec.osmType = EntityKey.fromKind((char) kind);
+        rec.lat = last.lat();
+        rec.lon = last.lon();
+        rec.type = last.type();
+        rec.subtype = last.subtype();
+        rec.names = toNameData(last.names());
+        rec.street = last.address() != null ? last.address().street() : null;
+        rec.houseNumber = last.address() != null ? last.address().houseNumber() : null;
+        rec.postcode = last.address() != null ? last.address().postcode() : null;
+        rec.city = last.address() != null ? last.address().city() : null;
+        rec.country = last.address() != null ? last.address().country() : null;
+        rec.validFrom = last.validFrom();
+        rec.validTo = last.validTo();
+        rec.version = last.version();
+        rec.timeline = timeline;
+        indexWriter.put(buildVersionedKey(kind, id, 0, 0), encodePoiIndexRec(rec));
+    }
+
+    private List<Long> nodeVersionTimestamps(long nodeId, long fromExclusive, long toExclusive,
+                                             RocksDB nodeVersionDb) {
+        if (toExclusive <= fromExclusive) return List.of();
+        byte[] start = new byte[16];
+        ByteBuffer.wrap(start).putLong(nodeId).putLong(fromExclusive + 1);
+        List<Long> result = new ArrayList<>();
+        try {
+            RocksIterator it = historicalNodeTimelineIterator;
+            boolean owned = false;
+            if (it == null) {
+                it = nodeVersionDb.newIterator();
+                owned = true;
+            }
+            try {
+                it.seek(start);
+                while (it.isValid()) {
+                    byte[] key = it.key();
+                    ByteBuffer bb = ByteBuffer.wrap(key);
+                    long id = bb.getLong(0);
+                    long timestamp = bb.getLong(8);
+                    if (id != nodeId || timestamp >= toExclusive) break;
+                    result.add(timestamp);
+                    it.next();
+                }
+            } finally {
+                if (owned) it.close();
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    private ResolvedPoiState buildHistoricalPoiState(PoiVersionRec version, long timestamp, RocksDB nodeVersionDb) {
+        PoiIndexRec rec = version.rec;
+        if (rec == null) return null;
+        if (version.nodeIds == null) {
+            return new ResolvedPoiState((float) version.lat, (float) version.lon,
+                    rec.type != null ? rec.type : "unknown",
+                    rec.subtype != null ? rec.subtype : "",
+                    toHistoryNames(rec.names), toHistoryAddress(rec),
+                    null);
+        }
+        ResolvedGeometry geometry = resolveWayGeometryAt(version.nodeIds, timestamp, nodeVersionDb);
+        if (geometry == null) return null;
+        return new ResolvedPoiState(geometry.lat, geometry.lon,
+                rec.type != null ? rec.type : "unknown",
+                rec.subtype != null ? rec.subtype : "",
+                toHistoryNames(rec.names), toHistoryAddress(rec), geometry.geometry);
+    }
+
+    private boolean isSignificantPoiChange(HistoryEntry previous, HistoryEntry next) {
+        if (!Objects.equals(previous.type(), next.type())
+                || !Objects.equals(previous.subtype(), next.subtype())) {
+            return true;
+        }
+        if (HistorySignificance.namesChanged(previous.names(), next.names())) {
+            return true;
+        }
+        if (HistorySignificance.addressChanged(previous.address(), next.address())) {
+            return true;
+        }
+        double geometryTolerance = config.getImportConfiguration().getHistoryGeometryTolerance();
+        if (previous.boundary() != null || next.boundary() != null) {
+            return HistorySignificance.geometryChanged(previous.boundary(), next.boundary(), geometryTolerance);
+        }
+        return HistorySignificance.nodeMoved(previous.lat(), previous.lon(), next.lat(), next.lon(),
+                config.getImportConfiguration().getHistoryNodeMoveThresholdMeters());
+    }
+
+    private ResolvedGeometry resolveWayGeometryAt(long[] nodeIds, long timestamp, RocksDB nodeVersionDb) {
+        List<Coordinate> coords = resolveCoordinatesAt(nodeIds, timestamp, nodeVersionDb);
+        if (coords == null || coords.size() < 3) return null;
+        if (!coords.getFirst().equals2D(coords.getLast())) {
+            coords.add(new Coordinate(coords.getFirst()));
+        }
+        if (coords.size() < 4) return null;
+        try {
+            LinearRing shell = GEOMETRY_FACTORY.createLinearRing(coords.toArray(new Coordinate[0]));
+            org.locationtech.jts.geom.Geometry geometry = GEOMETRY_FACTORY.createPolygon(shell);
+            if (!geometry.isValid()) {
+                geometry = geometry.buffer(0);
+            }
+            if (geometry == null || geometry.isEmpty() || !geometry.isValid()) return null;
+            EncodedGeometry encoded = GeometryCodec.encode(geometry);
+            if (encoded == null) return null;
+            Coordinate center = geometry.getEnvelopeInternal().centre();
+            return new ResolvedGeometry(encoded, (float) center.y, (float) center.x);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private List<Coordinate> resolveCoordinatesAt(long[] nodeIds, long timestamp, RocksDB nodeVersionDb) {
+        List<Coordinate> coords = new ArrayList<>(nodeIds.length);
+        for (long nodeId : nodeIds) {
+            NodeVersionRec node = resolveNodeAt(nodeId, timestamp, nodeVersionDb);
+            if (node == null || !node.visible) return null;
+            coords.add(new Coordinate(node.lon, node.lat));
+        }
+        return coords.size() >= 2 ? coords : null;
+    }
+
+    private NodeVersionRec resolveNodeAt(long nodeId, long timestamp, RocksDB nodeVersionDb) {
+        byte[] key = new byte[16];
+        ByteBuffer.wrap(key).putLong(nodeId).putLong(timestamp);
+        try {
+            RocksIterator it = historicalNodeIterator;
+            boolean owned = false;
+            if (it == null) {
+                it = nodeVersionDb.newIterator();
+                owned = true;
+            }
+            try {
+                it.seekForPrev(key);
+                if (!it.isValid()) return null;
+                byte[] found = it.key();
+                if (ByteBuffer.wrap(found).getLong(0) != nodeId) return null;
+                return decodeNodeVersionRec(it.value(), ByteBuffer.wrap(found).getLong(8));
+            } finally {
+                if (owned) it.close();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private WayVersionRec resolveWayAt(long wayId, long timestamp, RocksDB wayVersionDb) {
+        byte[] key = new byte[16];
+        ByteBuffer.wrap(key).putLong(wayId).putLong(timestamp);
+        try {
+            RocksIterator it = historicalWayIterator;
+            boolean owned = false;
+            if (it == null) {
+                it = wayVersionDb.newIterator();
+                owned = true;
+            }
+            try {
+                it.seekForPrev(key);
+                if (!it.isValid()) return null;
+                byte[] found = it.key();
+                if (ByteBuffer.wrap(found).getLong(0) != wayId) return null;
+                return decodeWayVersionRec(it.value(), ByteBuffer.wrap(found).getLong(8));
+            } finally {
+                if (owned) it.close();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void processAdministrativeBoundariesHistorical(RocksDB relVersionDb,
+                                                           RocksDB nodeVersionDb,
+                                                           RocksDB wayVersionDb,
+                                                           RocksDB gridIndexDb,
+                                                           RocksDB boundariesDb,
+                                                           ImportStatistics stats) throws Exception {
+        stats.incrementActiveThreads();
+        try (RocksBatchWriter boundariesWriter = new RocksBatchWriter(boundariesDb, 500, stats);
+             RocksIterator it = relVersionDb.newIterator()) {
+            it.seekToFirst();
+            long currentId = Long.MIN_VALUE;
+            List<RelVersionRec> versions = new ArrayList<>();
+            while (it.isValid()) {
+                byte[] key = it.key();
+                long id = ByteBuffer.wrap(key).getLong(0);
+                if (id != currentId) {
+                    if (!versions.isEmpty()) {
+                        stats.incrementBoundariesProcessed();
+                        storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
+                        versions.clear();
+                    }
+                    currentId = id;
+                }
+                versions.add(decodeRelVersionRec(it.value(), id, ByteBuffer.wrap(key).getLong(8)));
+                it.next();
+            }
+            if (!versions.isEmpty()) {
+                stats.incrementBoundariesProcessed();
+                storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
+            }
+            boundariesWriter.flush();
+        } finally {
+            stats.decrementActiveThreads();
+        }
+    }
+
+    private List<BoundaryVersionData> buildBoundaryTimeline(List<RelVersionRec> versions,
+                                                            RocksDB nodeVersionDb,
+                                                            RocksDB wayVersionDb,
+                                                            ImportStatistics stats) {
+        versions.sort(Comparator.comparingLong((RelVersionRec v) -> v.timestamp)
+                .thenComparingInt(v -> v.version));
+        Map<Long, RelVersionRec> events = new java.util.TreeMap<>();
+        for (int i = 0; i < versions.size(); i++) {
+            RelVersionRec version = versions.get(i);
+            long nextTimestamp = i + 1 < versions.size() ? versions.get(i + 1).timestamp : Long.MAX_VALUE;
+            events.put(version.timestamp, version);
+            if (version.visible && version.candidate && version.rec != null) {
+                for (long wayId : version.rec.outer) {
+                    for (long wayTimestamp : wayVersionTimestamps(wayId, version.timestamp, nextTimestamp, wayVersionDb)) {
+                        events.putIfAbsent(wayTimestamp, version);
+                    }
+                }
+                for (long wayId : version.rec.inner) {
+                    for (long wayTimestamp : wayVersionTimestamps(wayId, version.timestamp, nextTimestamp, wayVersionDb)) {
+                        events.putIfAbsent(wayTimestamp, version);
+                    }
+                }
+            }
+        }
+
+        List<BoundaryVersionData> timeline = new ArrayList<>();
+        BoundaryVersionData current = null;
+        double tolerance = config.getImportConfiguration().getHistoryGeometryTolerance();
+
+        for (Map.Entry<Long, RelVersionRec> event : events.entrySet()) {
+            long timestamp = event.getKey();
+            RelVersionRec version = event.getValue();
+            if (!version.visible || !version.candidate) {
+                if (current != null) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = null;
+                }
+                continue;
+            }
+            org.locationtech.jts.geom.Geometry geometry = buildGeometryFromRelVersion(version.rec, timestamp,
+                    wayVersionDb, nodeVersionDb, stats);
+            if (geometry == null || geometry.isEmpty()) {
+                if (current != null) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = null;
+                }
+                continue;
+            }
+            if (!geometry.isValid()) {
+                try {
+                    geometry = geometry.buffer(0);
+                } catch (Exception ignored) {
+                    geometry = null;
+                }
+            }
+            if (geometry == null || geometry.isEmpty() || !geometry.isValid()) {
+                continue;
+            }
+            geometry = geometrySimplificationService.simplifyByAdminLevel(geometry, version.rec.level);
+            if (geometry == null || geometry.isEmpty()) continue;
+            if (!geometry.isValid()) {
+                try {
+                    geometry = geometry.buffer(0);
+                } catch (Exception ignored) {
+                    geometry = null;
+                }
+            }
+            if (geometry == null || geometry.isEmpty()) continue;
+
+            BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
+                    version.rec.level, version.rec.name, version.rec.code, geometry);
+            if (current == null) {
+                current = next;
+            } else if (boundaryChanged(current, next, tolerance)) {
+                timeline.add(current.withValidity(current.validFrom(), timestamp));
+                current = next;
+            }
+        }
+        if (current != null) {
+            timeline.add(current);
+        }
+        return timeline;
+    }
+
+    private List<Long> wayVersionTimestamps(long wayId, long fromExclusive, long toExclusive,
+                                            RocksDB wayVersionDb) {
+        if (toExclusive <= fromExclusive) return List.of();
+        byte[] start = new byte[16];
+        ByteBuffer.wrap(start).putLong(wayId).putLong(fromExclusive + 1);
+        List<Long> result = new ArrayList<>();
+        try {
+            RocksIterator it = historicalWayTimelineIterator;
+            boolean owned = false;
+            if (it == null) {
+                it = wayVersionDb.newIterator();
+                owned = true;
+            }
+            try {
+                it.seek(start);
+                while (it.isValid()) {
+                    byte[] key = it.key();
+                    ByteBuffer bb = ByteBuffer.wrap(key);
+                    long id = bb.getLong(0);
+                    long timestamp = bb.getLong(8);
+                    if (id != wayId || timestamp >= toExclusive) break;
+                    result.add(timestamp);
+                    it.next();
+                }
+            } finally {
+                if (owned) it.close();
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    private boolean boundaryChanged(BoundaryVersionData previous, BoundaryVersionData next, double tolerance) {
+        if (previous.level() != next.level()
+                || !Objects.equals(previous.name(), next.name())
+                || !Objects.equals(previous.code(), next.code())) {
+            return true;
+        }
+        EncodedGeometry a = GeometryCodec.encode(previous.geometry());
+        EncodedGeometry b = GeometryCodec.encode(next.geometry());
+        return HistorySignificance.geometryChanged(a, b, tolerance);
+    }
+
+    private org.locationtech.jts.geom.Geometry buildGeometryFromRelVersion(RelRec rec,
+                                                                           long timestamp,
+                                                                           RocksDB wayVersionDb,
+                                                                           RocksDB nodeVersionDb,
+                                                                           ImportStatistics stats) {
+        Map<Long, List<Coordinate>> outerCoordinates = new HashMap<>();
+        Map<Long, List<Coordinate>> innerCoordinates = new HashMap<>();
+        for (long wayId : rec.outer) {
+            WayVersionRec way = resolveWayAt(wayId, timestamp, wayVersionDb);
+            if (way == null || !way.visible) continue;
+            List<Coordinate> coords = resolveCoordinatesAt(way.nodeIds, timestamp, nodeVersionDb);
+            if (coords != null && coords.size() >= 2) outerCoordinates.put(wayId, coords);
+        }
+        for (long wayId : rec.inner) {
+            WayVersionRec way = resolveWayAt(wayId, timestamp, wayVersionDb);
+            if (way == null || !way.visible) continue;
+            List<Coordinate> coords = resolveCoordinatesAt(way.nodeIds, timestamp, nodeVersionDb);
+            if (coords != null && coords.size() >= 2) innerCoordinates.put(wayId, coords);
+        }
+        List<List<Coordinate>> outerRings = stitchRings(outerCoordinates);
+        List<List<Coordinate>> innerRings = stitchRings(innerCoordinates);
+        return polygonizeRings(outerRings, innerRings, rec.osmId, stats);
+    }
+
+    private void storeBoundaryTimeline(long osmId,
+                                       List<BoundaryVersionData> timeline,
+                                       RocksBatchWriter boundariesWriter,
+                                       RocksDB gridIndexDb) throws Exception {
+        if (timeline.isEmpty()) return;
+        BoundaryVersionData last = timeline.getLast();
+        FlatBufferBuilder fbb = new FlatBufferBuilder(Math.max(1024, timeline.size() * 2048));
+
+        int[] historyOffsets = new int[Math.max(0, timeline.size() - 1)];
+        for (int i = 0; i < historyOffsets.length; i++) {
+            historyOffsets[i] = serializeBoundaryVersion(fbb, timeline.get(i));
+        }
+        int historyVector = Boundary.createHistoryVector(fbb, historyOffsets);
+
+        BoundaryBoxes boxes = boundaryBoxes(last.geometry(), true);
+        int nameOffset = fbb.createString(last.name() != null ? last.name() : "Unknown");
+        int codeOffset = fbb.createString(last.code() != null ? last.code() : "");
+        EncodedGeometry encoded = GeometryCodec.encode(last.geometry());
+        int geomDataOffset = Geometry.createDataVector(fbb, encoded.data());
+        int geomOffset = Geometry.createGeometry(fbb, geomDataOffset, encoded.format());
+
+        Boundary.startBoundary(fbb);
+        Boundary.addOsmId(fbb, osmId);
+        Boundary.addLevel(fbb, last.level());
+        Boundary.addName(fbb, nameOffset);
+        Boundary.addCode(fbb, codeOffset);
+        Boundary.addMinX(fbb, boxes.mbr().getMinX());
+        Boundary.addMinY(fbb, boxes.mbr().getMinY());
+        Boundary.addMaxX(fbb, boxes.mbr().getMaxX());
+        Boundary.addMaxY(fbb, boxes.mbr().getMaxY());
+        if (boxes.hasMir()) {
+            Boundary.addMirMinX(fbb, boxes.mirMinX());
+            Boundary.addMirMinY(fbb, boxes.mirMinY());
+            Boundary.addMirMaxX(fbb, boxes.mirMaxX());
+            Boundary.addMirMaxY(fbb, boxes.mirMaxY());
+        }
+        Boundary.addGeometry(fbb, geomOffset);
+        Boundary.addValidFrom(fbb, last.validFrom());
+        Boundary.addValidTo(fbb, last.validTo());
+        Boundary.addVersion(fbb, last.version());
+        Boundary.addHistory(fbb, historyVector);
+        int root = Boundary.endBoundary(fbb);
+        fbb.finish(root);
+
+        for (BoundaryVersionData version : timeline) {
+            updateBoundaryGrid(version.geometry(), osmId, gridIndexDb);
+        }
+        boundariesWriter.put(s2Helper.longToByteArray(osmId), fbb.sizedByteArray());
+    }
+
+    private int serializeBoundaryVersion(FlatBufferBuilder fbb, BoundaryVersionData version) {
+        BoundaryBoxes boxes = boundaryBoxes(version.geometry(), false);
+        EncodedGeometry encoded = GeometryCodec.encode(version.geometry());
+        int geomDataOffset = Geometry.createDataVector(fbb, encoded.data());
+        int geomOffset = Geometry.createGeometry(fbb, geomDataOffset, encoded.format());
+        int nameOffset = fbb.createString(version.name() != null ? version.name() : "Unknown");
+        int codeOffset = fbb.createString(version.code() != null ? version.code() : "");
+        BoundaryVersion.startBoundaryVersion(fbb);
+        BoundaryVersion.addValidFrom(fbb, version.validFrom());
+        BoundaryVersion.addValidTo(fbb, version.validTo());
+        BoundaryVersion.addVersion(fbb, version.version());
+        BoundaryVersion.addLevel(fbb, version.level());
+        BoundaryVersion.addName(fbb, nameOffset);
+        BoundaryVersion.addCode(fbb, codeOffset);
+        BoundaryVersion.addMinX(fbb, boxes.mbr().getMinX());
+        BoundaryVersion.addMinY(fbb, boxes.mbr().getMinY());
+        BoundaryVersion.addMaxX(fbb, boxes.mbr().getMaxX());
+        BoundaryVersion.addMaxY(fbb, boxes.mbr().getMaxY());
+        if (boxes.hasMir()) {
+            BoundaryVersion.addMirMinX(fbb, boxes.mirMinX());
+            BoundaryVersion.addMirMinY(fbb, boxes.mirMinY());
+            BoundaryVersion.addMirMaxX(fbb, boxes.mirMaxX());
+            BoundaryVersion.addMirMaxY(fbb, boxes.mirMaxY());
+        }
+        BoundaryVersion.addGeometry(fbb, geomOffset);
+        return BoundaryVersion.endBoundaryVersion(fbb);
+    }
+
+    private BoundaryBoxes boundaryBoxes(org.locationtech.jts.geom.Geometry geometry, boolean computeMir) {
+        Envelope mbr = geometry.getEnvelopeInternal();
+        boolean antimeridianCrossing = mbr.getWidth() > 180;
+        double mirMinX = 0, mirMinY = 0, mirMaxX = 0, mirMaxY = 0;
+        boolean hasMir = false;
+        if (computeMir && !antimeridianCrossing) {
+            try {
+                MaximumInscribedCircle mic = new MaximumInscribedCircle(geometry, 0.00001);
+                double radius = mic.getRadiusLine().getLength();
+                if (radius > 0) {
+                    Coordinate center = mic.getCenter().getCoordinate();
+                    double offset = radius / Math.sqrt(2);
+                    mirMinX = center.x - offset;
+                    mirMinY = center.y - offset;
+                    mirMaxX = center.x + offset;
+                    mirMaxY = center.y + offset;
+                    hasMir = true;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new BoundaryBoxes(mbr, mirMinX, mirMinY, mirMaxX, mirMaxY, hasMir);
+    }
+
+    private void updateBoundaryGrid(org.locationtech.jts.geom.Geometry geometry, long osmId, RocksDB gridIndexDb) throws Exception {
+        List<S2Polygon> s2Polygons = S2Geometry.toS2Polygons(geometry);
+        S2RegionCoverer coverer = S2RegionCoverer.builder()
+                .setMinLevel(S2Helper.GRID_LEVEL)
+                .setMaxLevel(S2Helper.GRID_LEVEL)
+                .setMaxCells(Integer.MAX_VALUE)
+                .build();
+        ArrayList<S2CellId> covering = new ArrayList<>();
+        ArrayList<S2CellId> partList = new ArrayList<>();
+        for (S2Polygon sp : s2Polygons) {
+            partList.clear();
+            coverer.getCovering(sp, partList);
+            covering.addAll(partList);
+        }
+        batchUpdateGridIndex(gridIndexDb, covering, osmId);
+    }
+
+    private void processBuildingBoundariesHistorical(RocksDB poiIndexDb,
+                                                      RocksDB appendBuildingDb,
+                                                      ImportStatistics stats) {
+        AtomicReference<Map<Long, List<BuildingData>>> shardBufferRef = new AtomicReference<>(new ConcurrentHashMap<>());
+        Runnable flushTask = () -> {
+            try {
+                Map<Long, List<BuildingData>> bufferToFlush = shardBufferRef.getAndSet(new ConcurrentHashMap<>());
+                if (!bufferToFlush.isEmpty()) {
+                    writeBuildingShardBatchAppendOnly(bufferToFlush, appendBuildingDb, stats);
+                }
+            } catch (Exception e) {
+                stats.recordError(ImportStatistics.Stage.PROCESSING_BUILDINGS, Kind.STORE, null, "flush-history-building-append-batch", e);
+            }
+        };
+        try (PeriodicFlusher _ = PeriodicFlusher.start("history-building-shard-flush", 5, 5, flushTask);
+             RocksIterator it = poiIndexDb.newIterator()) {
+            stats.incrementActiveThreads();
+            // POI index keys are ordered N... then W...; skip node records entirely.
+            it.seek(new byte[]{'W'});
+            while (it.isValid()) {
+                byte[] key = it.key();
+                if (key[0] == 'W') {
+                    long wayId = bytesToLong(key, 1);
+                    PoiIndexRec rec = decodePoiIndexRec(it.value());
+                    List<HistoryEntry> buildingTimeline = new ArrayList<>();
+                    if (rec.timeline != null) {
+                        double geometryTolerance = config.getImportConfiguration().getHistoryGeometryTolerance();
+                        HistoryEntry previous = null;
+                        for (HistoryEntry entry : rec.timeline) {
+                            if (!"building".equals(entry.type()) || entry.boundary() == null
+                                    || entry.boundary().isEmpty()) {
+                                continue;
+                            }
+                            if (previous == null) {
+                                buildingTimeline.add(entry);
+                                previous = entry;
+                            } else if (!Objects.equals(previous.subtype(), entry.subtype())
+                                    || HistorySignificance.geometryChanged(previous.boundary(), entry.boundary(),
+                                    geometryTolerance)) {
+                                buildingTimeline.add(entry);
+                                previous = entry;
+                            } else {
+                                HistoryEntry merged = previous.withValidity(previous.validFrom(), entry.validTo());
+                                buildingTimeline.set(buildingTimeline.size() - 1, merged);
+                                previous = merged;
+                            }
+                        }
+                    }
+                    if (!buildingTimeline.isEmpty()) {
+                        Set<Long> shardIds = new LinkedHashSet<>();
+                        for (HistoryEntry entry : buildingTimeline) {
+                            shardIds.add(s2Helper.getShardId(entry.lat(), entry.lon()));
+                        }
+                        HistoryEntry last = buildingTimeline.getLast();
+                        BuildingData data = new BuildingData(wayId, last.subtype(), null, last.boundary(),
+                                s2Helper.getShardId(last.lat(), last.lon()), buildingTimeline, shardIds);
+                        Map<Long, List<BuildingData>> buffer = shardBufferRef.get();
+                        for (long shardId : shardIds) {
+                            buffer.computeIfAbsent(shardId, _ -> new CopyOnWriteArrayList<>()).add(data);
+                        }
+                        stats.incrementBuildingsProcessed();
+                    }
+                }
+                it.next();
+            }
+            flushTask.run();
+        } finally {
+            stats.decrementActiveThreads();
+        }
+    }
+
+    private void pass2PoiShardingHistorical(RocksDB appendDb,
+                                            RocksDB boundariesDb,
+                                            RocksDB poiIndexDb,
+                                            RocksDB gridIndexDb,
+                                            ImportStatistics stats) {
+        AtomicReference<Map<Long, List<PoiData>>> shardBufferRef = new AtomicReference<>(new ConcurrentHashMap<>());
+        Runnable flushTask = () -> {
+            try {
+                Map<Long, List<PoiData>> bufferToFlush = shardBufferRef.getAndSet(new ConcurrentHashMap<>());
+                if (!bufferToFlush.isEmpty()) {
+                    writeShardBatchAppendOnly(bufferToFlush, appendDb, stats);
+                }
+            } catch (Exception e) {
+                stats.recordError(ImportStatistics.Stage.PROCESSING_POIS_SHARDING, Kind.STORE, null, "flush-history-append-batch", e);
+            }
+        };
+
+        try (PeriodicFlusher _ = PeriodicFlusher.start("history-shard-buffer-flush", 5, 5, flushTask);
+             RocksIterator it = poiIndexDb.newIterator()) {
+            stats.incrementActiveThreads();
+            com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> boundaryCache =
+                    Caffeine.newBuilder().maximumSize(1000).recordStats().build();
+            HierarchyCache hierarchyCache = new HierarchyCache(boundariesDb, gridIndexDb, s2Helper, boundaryCache);
+
+            long totalRecords = 0;
+            for (it.seekToFirst(); it.isValid(); it.next()) {
+                totalRecords++;
+            }
+            stats.setPoiIndexTotal(totalRecords);
+
+            it.seekToFirst();
+            while (it.isValid()) {
+                byte[] key = it.key();
+                byte kind = key[0];
+                long id = bytesToLong(key, 1);
+                stats.incrementPoiIndexRecRead();
+                PoiIndexRec rec = decodePoiIndexRec(it.value());
+                rec.kind = kind;
+                rec.id = id;
+                if (rec.timeline == null || rec.timeline.isEmpty()) {
+                    stats.incrementPoisProcessed(1);
+                    it.next();
+                    continue;
+                }
+
+                List<HistoryEntry> resolvedTimeline = new ArrayList<>(rec.timeline.size());
+                for (HistoryEntry entry : rec.timeline) {
+                    List<HierarchyCache.SimpleHierarchyItem> hierarchy =
+                            hierarchyCache.resolve(entry.lon(), entry.lat(), entry.validFrom());
+                    resolvedTimeline.add(new HistoryEntry(entry.validFrom(), entry.validTo(), entry.version(),
+                            entry.lat(), entry.lon(), entry.type(), entry.subtype(), entry.names(),
+                            entry.address(), toHistoryHierarchy(hierarchy), entry.boundary()));
+                }
+                HistoryEntry last = resolvedTimeline.getLast();
+                PoiData data = new PoiData(id, last.lat(), last.lon(), last.type(), last.subtype(),
+                        toNameData(last.names()), toAddressData(last.address()), toSimpleHierarchy(last.hierarchy()),
+                        last.boundary(), rec.osmType, resolvedTimeline);
+                Set<Long> shardIds = new LinkedHashSet<>();
+                for (HistoryEntry entry : resolvedTimeline) {
+                    if (Float.isFinite(entry.lat()) && Float.isFinite(entry.lon())) {
+                        shardIds.add(s2Helper.getShardId(entry.lat(), entry.lon()));
+                    }
+                }
+                if (shardIds.isEmpty()) {
+                    stats.incrementPoisProcessed(1);
+                    it.next();
+                    continue;
+                }
+                Map<Long, List<PoiData>> buffer = shardBufferRef.get();
+                for (long shardId : shardIds) {
+                    buffer.computeIfAbsent(shardId, _ -> new CopyOnWriteArrayList<>()).add(data);
+                }
+                stats.incrementPoisProcessed(1);
+                it.next();
+            }
+            stats.setPoiIndexRecReadDone();
+            flushTask.run();
+        } finally {
+            stats.decrementActiveThreads();
+        }
     }
 
     private void writeMetadataFile(List<Path> pbfFiles, Path dataDirectory) throws IOException {
@@ -306,7 +1443,8 @@ public class ImportService {
         String importTimestamp = DateTimeFormatter.ISO_INSTANT.format(now);
         String dataVersion = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC).format(now);
         ObjectMapper objectMapper = new ObjectMapper();
-        PaikkaMetadata metadata = new PaikkaMetadata(importTimestamp, dataVersion, pbfFiles.stream().map(path -> path.getFileName().toString()).toList(), S2Helper.GRID_LEVEL, version, GeometryCodec.FORMAT_NAME);
+        PaikkaMetadata metadata = new PaikkaMetadata(importTimestamp, dataVersion, pbfFiles.stream().map(path -> path.getFileName().toString()).toList(), S2Helper.GRID_LEVEL, version, GeometryCodec.FORMAT_NAME,
+                config.getImportConfiguration().isHistoryEnabled(), config.getImportConfiguration().isHistoryEnabled() ? 1 : 0);
 
         objectMapper.writeValue(metadataPath.toFile(), metadata);
         System.out.println("\n\033[1;32mMetadata file written to: " + metadataPath + "\033[0m");
@@ -481,6 +1619,7 @@ public class ImportService {
                         stats.incrementPoiIndexEntriesScanned();
                     }
                 }
+                stats.setPoiIndexTotal(total);
 
                 stats.setCurrentPhase(7, "2.1: Processing POIs & Sharding");
                 long step = Math.max(1, total / numReaders);
@@ -1072,7 +2211,8 @@ public class ImportService {
             }
             addr = new AddressData(rec.street, rec.houseNumber, rec.postcode, city, country);
         }
-        return new PoiData(rec.id, lat, lon, rec.type != null ? rec.type : "unknown", rec.subtype != null ? rec.subtype : "", rec.names != null ? rec.names : List.of(), addr, hierarchy, boundary);
+        return new PoiData(rec.id, lat, lon, rec.type != null ? rec.type : "unknown", rec.subtype != null ? rec.subtype : "", rec.names != null ? rec.names : List.of(), addr, hierarchy, boundary,
+                EntityKey.fromKind((char) rec.kind), List.of());
     }
 
     private String intern(String s) {
@@ -1130,43 +2270,28 @@ public class ImportService {
     }
 
     private int serializePoiData(FlatBufferBuilder builder, PoiData poi) {
-        int typeOff = builder.createString(poi.type());
-        int subtypeOff = builder.createString(poi.subtype());
+        HistoryEntry last = poi.timeline() != null && !poi.timeline().isEmpty() ? poi.timeline().getLast() : null;
+        String type = last != null ? last.type() : poi.type();
+        String subtype = last != null ? last.subtype() : poi.subtype();
+        List<NameData> names = last != null ? toNameData(last.names()) : poi.names();
+        AddressData addr = last != null ? toAddressData(last.address()) : poi.address();
+        List<HierarchyCache.SimpleHierarchyItem> hierarchy = last != null
+                ? toSimpleHierarchy(last.hierarchy()) : poi.hierarchy();
+        EncodedGeometry boundary = last != null ? last.boundary() : poi.boundary();
 
-        List<NameData> names = poi.names();
-        int[] nameOffs = new int[names.size()];
-        for (int j = 0; j < names.size(); j++) {
-            NameData n = names.get(j);
-            nameOffs[j] = Name.createName(builder, builder.createString(n.lang()), builder.createString(n.text()));
+        int typeOff = builder.createString(type != null ? type : "unknown");
+        int subtypeOff = builder.createString(subtype != null ? subtype : "");
+        int namesVecOff = POI.createNamesVector(builder, createNameOffsets(builder, names));
+        int addressOff = createAddressOffset(builder, addr);
+        int hierVecOff = POI.createHierarchyVector(builder, createHierarchyOffsets(builder, hierarchy));
+        int boundaryOff = createGeometryOffset(builder, boundary);
+
+        int historyCount = poi.timeline() != null ? Math.max(0, poi.timeline().size() - 1) : 0;
+        int[] historyOffsets = new int[historyCount];
+        for (int i = 0; i < historyCount; i++) {
+            historyOffsets[i] = serializePoiVersion(builder, poi.timeline().get(i));
         }
-        int namesVecOff = POI.createNamesVector(builder, nameOffs);
-
-        int addressOff = 0;
-        AddressData addr = poi.address();
-        if (addr != null) {
-            int streetOff = addr.street() != null ? builder.createString(addr.street()) : 0;
-            int houseNumberOff = addr.houseNumber() != null ? builder.createString(addr.houseNumber()) : 0;
-            int postcodeOff = addr.postcode() != null ? builder.createString(addr.postcode()) : 0;
-            int cityOff = addr.city() != null ? builder.createString(addr.city()) : 0;
-            int countryOff = addr.country() != null ? builder.createString(addr.country()) : 0;
-            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder, streetOff, houseNumberOff, postcodeOff, cityOff, countryOff);
-        }
-
-        List<HierarchyCache.SimpleHierarchyItem> hierarchy = poi.hierarchy();
-
-        int[] hierOffs = new int[hierarchy.size()];
-        for (int j = 0; j < hierarchy.size(); j++) {
-            HierarchyCache.SimpleHierarchyItem h = hierarchy.get(j);
-            hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder, h.level(), builder.createString(h.type()), builder.createString(h.name()), h.osmId(), builder.createString(h.code()));
-        }
-        int hierVecOff = POI.createHierarchyVector(builder, hierOffs);
-
-        int boundaryOff = 0;
-        EncodedGeometry boundary = poi.boundary();
-        if (boundary != null && !boundary.isEmpty()) {
-            int boundaryDataOff = Geometry.createDataVector(builder, boundary.data());
-            boundaryOff = Geometry.createGeometry(builder, boundaryDataOff, boundary.format());
-        }
+        int historyVector = POI.createHistoryVector(builder, historyOffsets);
 
         POI.startPOI(builder);
         POI.addId(builder, poi.id());
@@ -1178,7 +2303,117 @@ public class ImportService {
         if (addressOff != 0) POI.addAddress(builder, addressOff);
         POI.addHierarchy(builder, hierVecOff);
         if (boundaryOff != 0) POI.addBoundary(builder, boundaryOff);
+        POI.addOsmType(builder, poi.osmType());
+        if (last != null) {
+            POI.addValidFrom(builder, last.validFrom());
+            POI.addValidTo(builder, last.validTo());
+            POI.addVersion(builder, last.version());
+        }
+        POI.addHistory(builder, historyVector);
         return POI.endPOI(builder);
+    }
+
+    private int serializePoiVersion(FlatBufferBuilder builder, HistoryEntry entry) {
+        int typeOff = builder.createString(entry.type() != null ? entry.type() : "unknown");
+        int subtypeOff = builder.createString(entry.subtype() != null ? entry.subtype() : "");
+        int namesVecOff = PoiVersion.createNamesVector(builder, createHistoryNameOffsets(builder, entry.names()));
+        int addressOff = createHistoryAddressOffset(builder, entry.address());
+        int hierVecOff = PoiVersion.createHierarchyVector(builder, createHistoryHierarchyOffsets(builder, entry.hierarchy()));
+        int boundaryOff = createGeometryOffset(builder, entry.boundary());
+
+        PoiVersion.startPoiVersion(builder);
+        PoiVersion.addValidFrom(builder, entry.validFrom());
+        PoiVersion.addValidTo(builder, entry.validTo());
+        PoiVersion.addVersion(builder, entry.version());
+        PoiVersion.addLat(builder, entry.lat());
+        PoiVersion.addLon(builder, entry.lon());
+        PoiVersion.addType(builder, typeOff);
+        PoiVersion.addSubtype(builder, subtypeOff);
+        PoiVersion.addNames(builder, namesVecOff);
+        if (addressOff != 0) PoiVersion.addAddress(builder, addressOff);
+        PoiVersion.addHierarchy(builder, hierVecOff);
+        if (boundaryOff != 0) PoiVersion.addBoundary(builder, boundaryOff);
+        return PoiVersion.endPoiVersion(builder);
+    }
+
+    private int[] createNameOffsets(FlatBufferBuilder builder, List<NameData> names) {
+        if (names == null) return new int[0];
+        int[] offsets = new int[names.size()];
+        for (int i = 0; i < names.size(); i++) {
+            NameData name = names.get(i);
+            offsets[i] = Name.createName(builder,
+                    builder.createString(name.lang() != null ? name.lang() : ""),
+                    builder.createString(name.text() != null ? name.text() : ""));
+        }
+        return offsets;
+    }
+
+    private int[] createHistoryNameOffsets(FlatBufferBuilder builder, List<HistoryEntry.HistoryName> names) {
+        if (names == null) return new int[0];
+        int[] offsets = new int[names.size()];
+        for (int i = 0; i < names.size(); i++) {
+            HistoryEntry.HistoryName name = names.get(i);
+            offsets[i] = Name.createName(builder,
+                    builder.createString(name.lang() != null ? name.lang() : ""),
+                    builder.createString(name.text() != null ? name.text() : ""));
+        }
+        return offsets;
+    }
+
+    private int createAddressOffset(FlatBufferBuilder builder, AddressData addr) {
+        if (addr == null) return 0;
+        return com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+                addr.street() != null ? builder.createString(addr.street()) : 0,
+                addr.houseNumber() != null ? builder.createString(addr.houseNumber()) : 0,
+                addr.postcode() != null ? builder.createString(addr.postcode()) : 0,
+                addr.city() != null ? builder.createString(addr.city()) : 0,
+                addr.country() != null ? builder.createString(addr.country()) : 0);
+    }
+
+    private int createHistoryAddressOffset(FlatBufferBuilder builder, HistoryEntry.HistoryAddress addr) {
+        if (addr == null) return 0;
+        return com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+                addr.street() != null ? builder.createString(addr.street()) : 0,
+                addr.houseNumber() != null ? builder.createString(addr.houseNumber()) : 0,
+                addr.postcode() != null ? builder.createString(addr.postcode()) : 0,
+                addr.city() != null ? builder.createString(addr.city()) : 0,
+                addr.country() != null ? builder.createString(addr.country()) : 0);
+    }
+
+    private int[] createHierarchyOffsets(FlatBufferBuilder builder, List<HierarchyCache.SimpleHierarchyItem> hierarchy) {
+        if (hierarchy == null) return new int[0];
+        int[] offsets = new int[hierarchy.size()];
+        for (int i = 0; i < hierarchy.size(); i++) {
+            HierarchyCache.SimpleHierarchyItem item = hierarchy.get(i);
+            offsets[i] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+                    item.level(),
+                    builder.createString(item.type() != null ? item.type() : ""),
+                    builder.createString(item.name() != null ? item.name() : ""),
+                    item.osmId(),
+                    builder.createString(item.code() != null ? item.code() : ""));
+        }
+        return offsets;
+    }
+
+    private int[] createHistoryHierarchyOffsets(FlatBufferBuilder builder, List<HistoryEntry.HistoryHierarchy> hierarchy) {
+        if (hierarchy == null) return new int[0];
+        int[] offsets = new int[hierarchy.size()];
+        for (int i = 0; i < hierarchy.size(); i++) {
+            HistoryEntry.HistoryHierarchy item = hierarchy.get(i);
+            offsets[i] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+                    item.level(),
+                    builder.createString(item.type() != null ? item.type() : ""),
+                    builder.createString(item.name() != null ? item.name() : ""),
+                    item.osmId(),
+                    builder.createString(item.code() != null ? item.code() : ""));
+        }
+        return offsets;
+    }
+
+    private int createGeometryOffset(FlatBufferBuilder builder, EncodedGeometry geometry) {
+        if (geometry == null || geometry.isEmpty()) return 0;
+        int dataOffset = Geometry.createDataVector(builder, geometry.data());
+        return Geometry.createGeometry(builder, dataOffset, geometry.format());
     }
 
     private void compactBuildingShards(RocksDB appendDb, RocksDB buildingsDb, ImportStatistics stats) {
@@ -1266,19 +2501,41 @@ public class ImportService {
         String codeStr = building.code();
         int nameOff = nameStr != null ? builder.createString(nameStr) : 0;
         int codeOff = codeStr != null ? builder.createString(codeStr) : 0;
+        int geometryOff = copyGeometryTable(builder, building.geometry(reusableGeom));
 
-        int geometryOff = 0;
-        if (building.geometry(reusableGeom) != null && reusableGeom.dataLength() > 0) {
-            int geometryDataOff = Geometry.createDataVector(builder, reusableGeom.dataAsByteBuffer());
-            geometryOff = Geometry.createGeometry(builder, geometryDataOff, reusableGeom.format());
+        int historyLen = building.historyLength();
+        int[] historyOffs = new int[historyLen];
+        BuildingVersion reusableVersion = historyLen > 0 ? new BuildingVersion() : null;
+        for (int i = 0; i < historyLen; i++) {
+            building.history(reusableVersion, i);
+            historyOffs[i] = copyBuildingVersionFromFlatBuffer(builder, reusableVersion, reusableGeom);
         }
+        int historyVecOff = Building.createHistoryVector(builder, historyOffs);
 
         Building.startBuilding(builder);
         Building.addId(builder, building.id());
         if (nameOff != 0) Building.addName(builder, nameOff);
         if (codeOff != 0) Building.addCode(builder, codeOff);
         if (geometryOff != 0) Building.addGeometry(builder, geometryOff);
+        if (building.validFrom() != 0) Building.addValidFrom(builder, building.validFrom());
+        if (building.validTo() != 0) Building.addValidTo(builder, building.validTo());
+        if (building.version() != 0) Building.addVersion(builder, building.version());
+        Building.addHistory(builder, historyVecOff);
         return Building.endBuilding(builder);
+    }
+
+    private int copyBuildingVersionFromFlatBuffer(FlatBufferBuilder builder, BuildingVersion version, Geometry reusableGeom) {
+        int nameOff = version.name() != null ? builder.createString(version.name()) : 0;
+        int codeOff = version.code() != null ? builder.createString(version.code()) : 0;
+        int geometryOff = copyGeometryTable(builder, version.geometry(reusableGeom));
+        BuildingVersion.startBuildingVersion(builder);
+        BuildingVersion.addValidFrom(builder, version.validFrom());
+        BuildingVersion.addValidTo(builder, version.validTo());
+        BuildingVersion.addVersion(builder, version.version());
+        if (nameOff != 0) BuildingVersion.addName(builder, nameOff);
+        if (codeOff != 0) BuildingVersion.addCode(builder, codeOff);
+        if (geometryOff != 0) BuildingVersion.addGeometry(builder, geometryOff);
+        return BuildingVersion.endBuildingVersion(builder);
     }
 
     private void writeBuildingShardBatchAppendOnly(Map<Long, List<BuildingData>> shardBuffer, RocksDB appendDb, ImportStatistics stats) throws Exception {
@@ -1322,22 +2579,45 @@ public class ImportService {
     }
 
     private int serializeBuildingData(FlatBufferBuilder builder, BuildingData building) {
-        int nameOff = building.name() != null ? builder.createString(building.name()) : 0;
+        HistoryEntry last = building.timeline() != null && !building.timeline().isEmpty()
+                ? building.timeline().getLast() : null;
+        String name = last != null ? last.subtype() : building.name();
+        EncodedGeometry geometry = last != null ? last.boundary() : building.geometry();
+        int nameOff = name != null ? builder.createString(name) : 0;
         int codeOff = building.code() != null ? builder.createString(building.code()) : 0;
+        int geometryOff = createGeometryOffset(builder, geometry);
 
-        int geometryOff = 0;
-        EncodedGeometry geometry = building.geometry();
-        if (geometry != null && !geometry.isEmpty()) {
-            int geometryDataOff = Geometry.createDataVector(builder, geometry.data());
-            geometryOff = Geometry.createGeometry(builder, geometryDataOff, geometry.format());
+        int historyCount = building.timeline() != null ? Math.max(0, building.timeline().size() - 1) : 0;
+        int[] historyOffs = new int[historyCount];
+        for (int i = 0; i < historyCount; i++) {
+            historyOffs[i] = serializeBuildingVersion(builder, building.timeline().get(i));
         }
+        int historyVecOff = Building.createHistoryVector(builder, historyOffs);
 
         Building.startBuilding(builder);
         Building.addId(builder, building.id());
         if (nameOff != 0) Building.addName(builder, nameOff);
         if (codeOff != 0) Building.addCode(builder, codeOff);
         if (geometryOff != 0) Building.addGeometry(builder, geometryOff);
+        if (last != null) {
+            Building.addValidFrom(builder, last.validFrom());
+            Building.addValidTo(builder, last.validTo());
+            Building.addVersion(builder, last.version());
+        }
+        Building.addHistory(builder, historyVecOff);
         return Building.endBuilding(builder);
+    }
+
+    private int serializeBuildingVersion(FlatBufferBuilder builder, HistoryEntry entry) {
+        int nameOff = entry.subtype() != null ? builder.createString(entry.subtype()) : 0;
+        int geometryOff = createGeometryOffset(builder, entry.boundary());
+        BuildingVersion.startBuildingVersion(builder);
+        BuildingVersion.addValidFrom(builder, entry.validFrom());
+        BuildingVersion.addValidTo(builder, entry.validTo());
+        BuildingVersion.addVersion(builder, entry.version());
+        if (nameOff != 0) BuildingVersion.addName(builder, nameOff);
+        if (geometryOff != 0) BuildingVersion.addGeometry(builder, geometryOff);
+        return BuildingVersion.endBuildingVersion(builder);
     }
 
 
@@ -1425,82 +2705,55 @@ public class ImportService {
     }
 
     private int copyPoiFromFlatBuffer(FlatBufferBuilder builder, POI poi, Name reusableName, HierarchyItem reusableHier, Address reusableAddr, Geometry reusableGeom) {
-
         String typeStr = poi.type();
         String subtypeStr = poi.subtype();
         int typeOff = typeStr != null ? builder.createString(typeStr) : 0;
         int subtypeOff = subtypeStr != null ? builder.createString(subtypeStr) : 0;
 
         int namesLen = poi.namesLength();
-        int namesVecOff;
-        if (namesLen > 0) {
-            int[] nameOffs = new int[namesLen];
-            for (int j = 0; j < namesLen; j++) {
-                poi.names(reusableName, j);
-                String lang = reusableName.lang();
-                String text = reusableName.text();
-                int langOff = lang != null ? builder.createString(lang) : 0;
-                int textOff = text != null ? builder.createString(text) : 0;
-                nameOffs[j] = Name.createName(builder, langOff, textOff);
-            }
-            namesVecOff = POI.createNamesVector(builder, nameOffs);
-        } else {
-            namesVecOff = POI.createNamesVector(builder, new int[0]);
+        int[] nameOffs = new int[namesLen];
+        for (int j = 0; j < namesLen; j++) {
+            poi.names(reusableName, j);
+            nameOffs[j] = Name.createName(builder,
+                    reusableName.lang() != null ? builder.createString(reusableName.lang()) : 0,
+                    reusableName.text() != null ? builder.createString(reusableName.text()) : 0);
         }
+        int namesVecOff = POI.createNamesVector(builder, nameOffs);
 
         int addressOff = 0;
         if (poi.address(reusableAddr) != null) {
-            String street = reusableAddr.street();
-            String houseNumber = reusableAddr.houseNumber();
-            String postcode = reusableAddr.postcode();
-            String city = reusableAddr.city();
-            String country = reusableAddr.country();
-
-            int streetOff = street != null ? builder.createString(street) : 0;
-            int houseNumberOff = houseNumber != null ? builder.createString(houseNumber) : 0;
-            int postcodeOff = postcode != null ? builder.createString(postcode) : 0;
-            int cityOff = city != null ? builder.createString(city) : 0;
-            int countryOff = country != null ? builder.createString(country) : 0;
-
-            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder, streetOff, houseNumberOff, postcodeOff, cityOff, countryOff);
+            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+                    reusableAddr.street() != null ? builder.createString(reusableAddr.street()) : 0,
+                    reusableAddr.houseNumber() != null ? builder.createString(reusableAddr.houseNumber()) : 0,
+                    reusableAddr.postcode() != null ? builder.createString(reusableAddr.postcode()) : 0,
+                    reusableAddr.city() != null ? builder.createString(reusableAddr.city()) : 0,
+                    reusableAddr.country() != null ? builder.createString(reusableAddr.country()) : 0);
         }
 
         int hierLen = poi.hierarchyLength();
-
-        int hierVecOff;
-        if (hierLen > 0) {
-            int[] hierOffs = new int[hierLen];
-            for (int j = 0; j < hierLen; j++) {
-                poi.hierarchy(reusableHier, j);
-                String hType = reusableHier.type();
-                String hName = reusableHier.name();
-                String hCode = reusableHier.code();
-                int hTypeOff = hType != null ? builder.createString(hType) : 0;
-                int hNameOff = hName != null ? builder.createString(hName) : 0;
-                int hCodeOff = hCode != null ? builder.createString(hCode) : 0;
-                hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder, reusableHier.level(), hTypeOff, hNameOff, reusableHier.osmId(), hCodeOff);
-            }
-            hierVecOff = POI.createHierarchyVector(builder, hierOffs);
-        } else {
-            hierVecOff = POI.createHierarchyVector(builder, new int[0]);
+        int[] hierOffs = new int[hierLen];
+        for (int j = 0; j < hierLen; j++) {
+            poi.hierarchy(reusableHier, j);
+            hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+                    reusableHier.level(),
+                    reusableHier.type() != null ? builder.createString(reusableHier.type()) : 0,
+                    reusableHier.name() != null ? builder.createString(reusableHier.name()) : 0,
+                    reusableHier.osmId(),
+                    reusableHier.code() != null ? builder.createString(reusableHier.code()) : 0);
         }
+        int hierVecOff = POI.createHierarchyVector(builder, hierOffs);
 
-        int boundaryOff = 0;
-        if (poi.boundary(reusableGeom) != null && reusableGeom.dataLength() > 0) {
-            ByteBuffer boundaryBuf = reusableGeom.dataAsByteBuffer();
-            if (boundaryBuf != null) {
-                int boundaryDataOff = Geometry.createDataVector(builder, boundaryBuf);
-                boundaryOff = Geometry.createGeometry(builder, boundaryDataOff, reusableGeom.format());
-            } else {
-                int len = reusableGeom.dataLength();
-                byte[] boundaryBytes = new byte[len];
-                for (int k = 0; k < len; k++) {
-                    boundaryBytes[k] = (byte) reusableGeom.data(k);
-                }
-                int boundaryDataOff = Geometry.createDataVector(builder, boundaryBytes);
-                boundaryOff = Geometry.createGeometry(builder, boundaryDataOff, reusableGeom.format());
-            }
+        int boundaryOff = copyGeometryTable(builder, poi.boundary(reusableGeom));
+
+        int historyLen = poi.historyLength();
+        int[] historyOffs = new int[historyLen];
+        PoiVersion reusableVersion = historyLen > 0 ? new PoiVersion() : null;
+        for (int j = 0; j < historyLen; j++) {
+            poi.history(reusableVersion, j);
+            historyOffs[j] = copyPoiVersionFromFlatBuffer(builder, reusableVersion, reusableName,
+                    reusableHier, reusableAddr, reusableGeom);
         }
+        int historyVecOff = POI.createHistoryVector(builder, historyOffs);
 
         POI.startPOI(builder);
         POI.addId(builder, poi.id());
@@ -1512,7 +2765,80 @@ public class ImportService {
         if (addressOff != 0) POI.addAddress(builder, addressOff);
         POI.addHierarchy(builder, hierVecOff);
         if (boundaryOff != 0) POI.addBoundary(builder, boundaryOff);
+        if (poi.osmType() != 0) POI.addOsmType(builder, poi.osmType());
+        if (poi.validFrom() != 0) POI.addValidFrom(builder, poi.validFrom());
+        if (poi.validTo() != 0) POI.addValidTo(builder, poi.validTo());
+        if (poi.version() != 0) POI.addVersion(builder, poi.version());
+        POI.addHistory(builder, historyVecOff);
         return POI.endPOI(builder);
+    }
+
+    private int copyPoiVersionFromFlatBuffer(FlatBufferBuilder builder, PoiVersion version,
+                                             Name reusableName, HierarchyItem reusableHier,
+                                             Address reusableAddr, Geometry reusableGeom) {
+        int typeOff = version.type() != null ? builder.createString(version.type()) : 0;
+        int subtypeOff = version.subtype() != null ? builder.createString(version.subtype()) : 0;
+
+        int namesLen = version.namesLength();
+        int[] nameOffs = new int[namesLen];
+        for (int j = 0; j < namesLen; j++) {
+            version.names(reusableName, j);
+            nameOffs[j] = Name.createName(builder,
+                    reusableName.lang() != null ? builder.createString(reusableName.lang()) : 0,
+                    reusableName.text() != null ? builder.createString(reusableName.text()) : 0);
+        }
+        int namesVecOff = PoiVersion.createNamesVector(builder, nameOffs);
+
+        int addressOff = 0;
+        if (version.address(reusableAddr) != null) {
+            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+                    reusableAddr.street() != null ? builder.createString(reusableAddr.street()) : 0,
+                    reusableAddr.houseNumber() != null ? builder.createString(reusableAddr.houseNumber()) : 0,
+                    reusableAddr.postcode() != null ? builder.createString(reusableAddr.postcode()) : 0,
+                    reusableAddr.city() != null ? builder.createString(reusableAddr.city()) : 0,
+                    reusableAddr.country() != null ? builder.createString(reusableAddr.country()) : 0);
+        }
+
+        int hierLen = version.hierarchyLength();
+        int[] hierOffs = new int[hierLen];
+        for (int j = 0; j < hierLen; j++) {
+            version.hierarchy(reusableHier, j);
+            hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+                    reusableHier.level(),
+                    reusableHier.type() != null ? builder.createString(reusableHier.type()) : 0,
+                    reusableHier.name() != null ? builder.createString(reusableHier.name()) : 0,
+                    reusableHier.osmId(),
+                    reusableHier.code() != null ? builder.createString(reusableHier.code()) : 0);
+        }
+        int hierVecOff = PoiVersion.createHierarchyVector(builder, hierOffs);
+
+        int boundaryOff = copyGeometryTable(builder, version.boundary(reusableGeom));
+
+        PoiVersion.startPoiVersion(builder);
+        PoiVersion.addValidFrom(builder, version.validFrom());
+        PoiVersion.addValidTo(builder, version.validTo());
+        PoiVersion.addVersion(builder, version.version());
+        PoiVersion.addLat(builder, version.lat());
+        PoiVersion.addLon(builder, version.lon());
+        if (typeOff != 0) PoiVersion.addType(builder, typeOff);
+        if (subtypeOff != 0) PoiVersion.addSubtype(builder, subtypeOff);
+        PoiVersion.addNames(builder, namesVecOff);
+        if (addressOff != 0) PoiVersion.addAddress(builder, addressOff);
+        PoiVersion.addHierarchy(builder, hierVecOff);
+        if (boundaryOff != 0) PoiVersion.addBoundary(builder, boundaryOff);
+        return PoiVersion.endPoiVersion(builder);
+    }
+
+    private int copyGeometryTable(FlatBufferBuilder builder, Geometry geometry) {
+        if (geometry == null || geometry.dataLength() == 0) return 0;
+        ByteBuffer buffer = geometry.dataAsByteBuffer();
+        if (buffer != null) {
+            return Geometry.createGeometry(builder, Geometry.createDataVector(builder, buffer), geometry.format());
+        }
+        int len = geometry.dataLength();
+        byte[] data = new byte[len];
+        for (int i = 0; i < len; i++) data[i] = (byte) geometry.data(i);
+        return Geometry.createGeometry(builder, Geometry.createDataVector(builder, data), geometry.format());
     }
 
     private org.locationtech.jts.geom.Geometry buildGeometryFromWay(long wayId, RocksDB nodeCache, RocksDB wayIndexDb, ImportStatistics stats) {
@@ -1543,6 +2869,13 @@ public class ImportService {
     private org.locationtech.jts.geom.Geometry buildGeometryFromRelRec(RelRec rec, RocksDB nodeCache, RocksDB wayIndexDb, ImportStatistics stats) {
         List<List<Coordinate>> outerRings = buildConnectedRings(toList(rec.outer), nodeCache, wayIndexDb);
         List<List<Coordinate>> innerRings = buildConnectedRings(toList(rec.inner), nodeCache, wayIndexDb);
+        return polygonizeRings(outerRings, innerRings, rec.osmId, stats);
+    }
+
+    private org.locationtech.jts.geom.Geometry polygonizeRings(List<List<Coordinate>> outerRings,
+                                                                List<List<Coordinate>> innerRings,
+                                                                long osmId,
+                                                                ImportStatistics stats) {
         if (outerRings.isEmpty()) return null;
 
         Polygonizer polygonizer = new Polygonizer();
@@ -1550,14 +2883,14 @@ public class ImportService {
             try {
                 polygonizer.add(GEOMETRY_FACTORY.createLinearRing(outerRing.toArray(new Coordinate[0])));
             } catch (Exception e) {
-                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, rec.osmId, "createLinearRing-outer", e);
+                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, osmId, "createLinearRing-outer", e);
             }
         }
         for (List<Coordinate> innerRing : innerRings) {
             try {
                 polygonizer.add(GEOMETRY_FACTORY.createLinearRing(innerRing.toArray(new Coordinate[0])));
             } catch (Exception e) {
-                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.READ, rec.osmId, "buildConnectedRings-inner", e);
+                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.READ, osmId, "buildConnectedRings-inner", e);
             }
         }
 
@@ -1579,7 +2912,7 @@ public class ImportService {
                         }
                     }
                 } catch (Exception repairEx) {
-                    stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, rec.osmId, "repair-polygon", repairEx);
+                    stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, osmId, "repair-polygon", repairEx);
                 }
             }
         }
@@ -1729,6 +3062,10 @@ public class ImportService {
             List<Coordinate> coords = buildCoordinatesFromWay(nodeCache, nodeSeq);
             if (coords != null && coords.size() >= 2) wayCoordinates.put(wayId, coords);
         }
+        return stitchRings(wayCoordinates);
+    }
+
+    private List<List<Coordinate>> stitchRings(Map<Long, List<Coordinate>> wayCoordinates) {
         if (wayCoordinates.isEmpty()) return Collections.emptyList();
         List<List<Coordinate>> rings = new ArrayList<>();
         Set<Long> usedWays = new HashSet<>();
@@ -1806,7 +3143,7 @@ public class ImportService {
         FlatBufferBuilder fbb = new FlatBufferBuilder(1024);
         byte[] wkb = new WKBWriter().write(geometry);
         int geomDataOffset = Geometry.createDataVector(fbb, wkb);
-        int geomOffset = Geometry.createGeometry(fbb, geomDataOffset);
+        int geomOffset = Geometry.createGeometry(fbb, geomDataOffset, 0);
         Envelope mbr = geometry.getEnvelopeInternal();
         boolean antimeridianCrossing = mbr.getWidth() > 180;
 
@@ -1911,7 +3248,16 @@ public class ImportService {
         }
     }
 
+    private boolean looksLikeHistoryInput(Path path) {
+        String name = path.getFileName() != null ? path.getFileName().toString().toLowerCase(Locale.ROOT) : "";
+        return name.contains(".osh.") || name.endsWith(".osh.pbf") || name.contains("history");
+    }
+
     private void withPbfIterator(Path pbfFile, ConsumerWithException<OsmIterator> consumer) throws Exception {
+        withPbfIterator(pbfFile, false, consumer);
+    }
+
+    private void withPbfIterator(Path pbfFile, boolean fetchMetadata, ConsumerWithException<OsmIterator> consumer) throws Exception {
         try (RandomAccessFile file = new RandomAccessFile(pbfFile.toFile(), "r"); FileChannel channel = file.getChannel()) {
 
             long fileSize = channel.size();
@@ -1968,7 +3314,7 @@ public class ImportService {
                 }
             };
 
-            consumer.accept(new PbfIterator(inputStream, false));
+            consumer.accept(new PbfIterator(inputStream, fetchMetadata));
         }
     }
 
@@ -1983,6 +3329,7 @@ public class ImportService {
         pbfFilePaths.forEach(p -> System.out.println("  - " + p));
         System.out.println("Data Dir: " + dataDir);
         System.out.println("Max Import Threads: " + config.getImportConfiguration().getThreads());
+        System.out.println("History enabled: " + config.getImportConfiguration().isHistoryEnabled());
         long maxHeapBytes = Runtime.getRuntime().maxMemory();
         String maxHeapSize = (maxHeapBytes == Long.MAX_VALUE) ? "unlimited" : (maxHeapBytes / (1024 * 1024 * 1024)) + "GB";
         System.out.println("Max Heap: " + maxHeapSize);
@@ -2049,7 +3396,11 @@ public class ImportService {
                                    Path neededNodesDbPath,
                                    Path relIndexDbPath,
                                    Path poiIndexDbPath,
-                                   Path appendDbPath) {
+                                   Path appendDbPath,
+                                   Path poiVersionDbPath,
+                                   Path wayVersionDbPath,
+                                   Path relVersionDbPath,
+                                   Path nodeVersionDbPath) {
         long shards = computeDirectorySize(shardsDbPath);
         long boundaries = computeDirectorySize(boundariesDbPath);
         long buildings = computeDirectorySize(buildingsDbPath);
@@ -2065,7 +3416,12 @@ public class ImportService {
         long poi = computeDirectorySize(poiIndexDbPath);
         long append = computeDirectorySize(appendDbPath);
         long appendBuilding = computeDirectorySize(appendBuildingDbPath);
-        long tmpTotal = grid + buildingGrid + node + way + boundaryWay + needed + rel + poi + append + appendBuilding;
+        long poiVersion = computeDirectorySize(poiVersionDbPath);
+        long wayVersion = computeDirectorySize(wayVersionDbPath);
+        long relVersion = computeDirectorySize(relVersionDbPath);
+        long nodeVersion = computeDirectorySize(nodeVersionDbPath);
+        long tmpTotal = grid + buildingGrid + node + way + boundaryWay + needed + rel + poi
+                + append + appendBuilding + poiVersion + wayVersion + relVersion + nodeVersion;
 
         stats.setShardsBytes(shards);
         stats.setBoundariesBytes(boundaries);
@@ -2087,7 +3443,7 @@ public class ImportService {
 
     private record PoiData(long id, double lat, double lon, String type, String subtype, List<NameData> names,
                            AddressData address, List<HierarchyCache.SimpleHierarchyItem> hierarchy,
-                           EncodedGeometry boundary) {
+                           EncodedGeometry boundary, int osmType, List<HistoryEntry> timeline) {
     }
 
     private record NameData(String lang, String text) {
@@ -2099,7 +3455,113 @@ public class ImportService {
     private record BoundaryResultLite(long osmId, int level, String name, String code, org.locationtech.jts.geom.Geometry geometry) {
     }
 
-    private record BuildingData(long id, String name, String code, EncodedGeometry geometry, long shardId) {
+    private record BoundaryVersionData(long validFrom, long validTo, int version, int level,
+                                       String name, String code, org.locationtech.jts.geom.Geometry geometry) {
+        BoundaryVersionData withValidity(long from, long to) {
+            return new BoundaryVersionData(from, to, version, level, name, code, geometry);
+        }
+    }
+
+    private record BoundaryBoxes(Envelope mbr, double mirMinX, double mirMinY,
+                                 double mirMaxX, double mirMaxY, boolean hasMir) {
+    }
+
+    private record BuildingData(long id, String name, String code, EncodedGeometry geometry, long shardId,
+                                List<HistoryEntry> timeline, Set<Long> shardIds) {
+        BuildingData(long id, String name, String code, EncodedGeometry geometry, long shardId) {
+            this(id, name, code, geometry, shardId, List.of(), Set.of(shardId));
+        }
+    }
+
+    private record ResolvedPoiState(float lat, float lon, String type, String subtype,
+                                    List<HistoryEntry.HistoryName> names,
+                                    HistoryEntry.HistoryAddress address,
+                                    EncodedGeometry geometry) {
+    }
+
+    private record ResolvedGeometry(EncodedGeometry geometry, float lat, float lon) {
+    }
+
+    private static class PoiVersionRec {
+        long timestamp;
+        int version;
+        boolean visible;
+        boolean candidate;
+        double lat = Double.NaN;
+        double lon = Double.NaN;
+        PoiIndexRec rec;
+        long[] nodeIds;
+    }
+
+    private static class WayVersionRec {
+        long timestamp;
+        int version;
+        boolean visible;
+        long[] nodeIds;
+    }
+
+    private static class NodeVersionRec {
+        long timestamp;
+        int version;
+        boolean visible;
+        double lat = Double.NaN;
+        double lon = Double.NaN;
+    }
+
+    private static class RelVersionRec {
+        long timestamp;
+        int version;
+        boolean visible;
+        boolean candidate;
+        RelRec rec;
+    }
+
+    private static final class GrowableBuffer {
+        private byte[] data = new byte[256];
+        private int size;
+
+        private void ensure(int extra) {
+            if (size + extra <= data.length) return;
+            int capacity = data.length;
+            while (capacity < size + extra) capacity <<= 1;
+            data = java.util.Arrays.copyOf(data, capacity);
+        }
+
+        void put(byte value) {
+            ensure(1);
+            data[size++] = value;
+        }
+
+        void put(byte[] value) {
+            ensure(value.length);
+            System.arraycopy(value, 0, data, size, value.length);
+            size += value.length;
+        }
+
+        void putInt(int value) {
+            ensure(4);
+            data[size++] = (byte) (value >>> 24);
+            data[size++] = (byte) (value >>> 16);
+            data[size++] = (byte) (value >>> 8);
+            data[size++] = (byte) value;
+        }
+
+        void putLong(long value) {
+            putInt((int) (value >>> 32));
+            putInt((int) value);
+        }
+
+        void putDouble(double value) {
+            putLong(Double.doubleToLongBits(value));
+        }
+
+        void putFloat(float value) {
+            putInt(Float.floatToIntBits(value));
+        }
+
+        byte[] array() {
+            return java.util.Arrays.copyOf(data, size);
+        }
     }
 
     private Long safeEntityId(EntityContainer container) {
@@ -2217,6 +3679,12 @@ public class ImportService {
         String postcode;
         String city;
         String country;
+        // Historical grouping (null/empty for modern imports)
+        int osmType;
+        long validFrom;
+        long validTo;
+        int version;
+        List<HistoryEntry> timeline;
     }
 
     private record PoiQueueItem(PoiIndexRec rec, long s2SortKey, byte[] cachedWayNodes) {
@@ -2329,6 +3797,9 @@ public class ImportService {
     }
 
     private byte[] encodePoiIndexRec(PoiIndexRec rec) {
+        if (rec.timeline != null && !rec.timeline.isEmpty()) {
+            return encodePoiIndexRecHistory(rec);
+        }
         int namesSize = 4;
         for (NameData n : rec.names != null ? rec.names : List.<NameData>of()) {
             byte[] l = bytes(n.lang());
@@ -2364,7 +3835,30 @@ public class ImportService {
         return bb.array();
     }
 
+    private byte[] encodePoiIndexRecHistory(PoiIndexRec rec) {
+        GrowableBuffer bb = new GrowableBuffer();
+        bb.putInt(HISTORY_MAGIC);
+        bb.put((byte) rec.osmType);
+        bb.putLong(rec.validFrom);
+        bb.putLong(rec.validTo);
+        bb.putInt(rec.version);
+        bb.putDouble(rec.lat);
+        bb.putDouble(rec.lon);
+        putBytes(bb, bytes(rec.type));
+        putBytes(bb, bytes(rec.subtype));
+        putNameData(bb, rec.names);
+        putAddress(bb, rec.street, rec.houseNumber, rec.postcode, rec.city, rec.country);
+        bb.putInt(rec.timeline.size());
+        for (HistoryEntry entry : rec.timeline) {
+            putHistoryEntry(bb, entry);
+        }
+        return bb.array();
+    }
+
     private PoiIndexRec decodePoiIndexRec(byte[] b) {
+        if (b.length >= 4 && ByteBuffer.wrap(b).getInt(0) == HISTORY_MAGIC) {
+            return decodePoiIndexRecHistory(b);
+        }
         ByteBuffer bb = ByteBuffer.wrap(b);
         PoiIndexRec rec = new PoiIndexRec();
         rec.lat = bb.getDouble();
@@ -2385,6 +3879,159 @@ public class ImportService {
         rec.city = getString(bb);
         rec.country = getString(bb);
         return rec;
+    }
+
+    private PoiIndexRec decodePoiIndexRecHistory(byte[] b) {
+        ByteBuffer bb = ByteBuffer.wrap(b);
+        bb.getInt(); // magic
+        PoiIndexRec rec = new PoiIndexRec();
+        rec.osmType = bb.get() & 0xFF;
+        rec.validFrom = bb.getLong();
+        rec.validTo = bb.getLong();
+        rec.version = bb.getInt();
+        rec.lat = bb.getDouble();
+        rec.lon = bb.getDouble();
+        rec.type = getString(bb);
+        rec.subtype = getString(bb);
+        rec.names = readNameData(bb);
+        AddressData address = readAddress(bb);
+        rec.street = address.street();
+        rec.houseNumber = address.houseNumber();
+        rec.postcode = address.postcode();
+        rec.city = address.city();
+        rec.country = address.country();
+        int count = bb.getInt();
+        List<HistoryEntry> timeline = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            timeline.add(readHistoryEntry(bb));
+        }
+        rec.timeline = timeline;
+        return rec;
+    }
+
+    private void putHistoryEntry(GrowableBuffer bb, HistoryEntry entry) {
+        bb.putLong(entry.validFrom());
+        bb.putLong(entry.validTo());
+        bb.putInt(entry.version());
+        bb.putFloat(entry.lat());
+        bb.putFloat(entry.lon());
+        putBytes(bb, bytes(entry.type()));
+        putBytes(bb, bytes(entry.subtype()));
+        putHistoryNames(bb, entry.names());
+        putHistoryAddress(bb, entry.address());
+        List<HistoryEntry.HistoryHierarchy> hierarchy = entry.hierarchy();
+        bb.putInt(hierarchy != null ? hierarchy.size() : 0);
+        if (hierarchy != null) {
+            for (HistoryEntry.HistoryHierarchy item : hierarchy) {
+                bb.putInt(item.level());
+                putBytes(bb, bytes(item.type()));
+                putBytes(bb, bytes(item.name()));
+                bb.putLong(item.osmId());
+                putBytes(bb, bytes(item.code()));
+            }
+        }
+        EncodedGeometry geometry = entry.boundary();
+        if (geometry == null || geometry.isEmpty()) {
+            bb.put((byte) 0);
+            bb.putInt(0);
+        } else {
+            bb.put(geometry.format());
+            bb.putInt(geometry.data().length);
+            bb.put(geometry.data());
+        }
+    }
+
+    private HistoryEntry readHistoryEntry(ByteBuffer bb) {
+        long validFrom = bb.getLong();
+        long validTo = bb.getLong();
+        int version = bb.getInt();
+        float lat = bb.getFloat();
+        float lon = bb.getFloat();
+        String type = getString(bb);
+        String subtype = getString(bb);
+        List<HistoryEntry.HistoryName> names = readHistoryNames(bb);
+        HistoryEntry.HistoryAddress address = readHistoryAddress(bb);
+        int hierarchyCount = bb.getInt();
+        List<HistoryEntry.HistoryHierarchy> hierarchy = new ArrayList<>(hierarchyCount);
+        for (int i = 0; i < hierarchyCount; i++) {
+            hierarchy.add(new HistoryEntry.HistoryHierarchy(bb.getInt(), getString(bb),
+                    getString(bb), bb.getLong(), getString(bb)));
+        }
+        byte format = bb.get();
+        int length = bb.getInt();
+        EncodedGeometry geometry = null;
+        if (length > 0) {
+            byte[] data = new byte[length];
+            bb.get(data);
+            geometry = new EncodedGeometry(format, data);
+        }
+        return new HistoryEntry(validFrom, validTo, version, lat, lon, type, subtype,
+                names, address, hierarchy, geometry);
+    }
+
+    private void putNameData(GrowableBuffer bb, List<NameData> names) {
+        bb.putInt(names != null ? names.size() : 0);
+        if (names != null) {
+            for (NameData name : names) {
+                putBytes(bb, bytes(name.lang()));
+                putBytes(bb, bytes(name.text()));
+            }
+        }
+    }
+
+    private List<NameData> readNameData(ByteBuffer bb) {
+        int count = bb.getInt();
+        List<NameData> names = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            names.add(new NameData(getString(bb), getString(bb)));
+        }
+        return names;
+    }
+
+    private void putAddress(GrowableBuffer bb, String street, String houseNumber, String postcode,
+                            String city, String country) {
+        putBytes(bb, bytes(street));
+        putBytes(bb, bytes(houseNumber));
+        putBytes(bb, bytes(postcode));
+        putBytes(bb, bytes(city));
+        putBytes(bb, bytes(country));
+    }
+
+    private AddressData readAddress(ByteBuffer bb) {
+        return new AddressData(getString(bb), getString(bb), getString(bb), getString(bb), getString(bb));
+    }
+
+    private void putHistoryNames(GrowableBuffer bb, List<HistoryEntry.HistoryName> names) {
+        bb.putInt(names != null ? names.size() : 0);
+        if (names != null) {
+            for (HistoryEntry.HistoryName name : names) {
+                putBytes(bb, bytes(name.lang()));
+                putBytes(bb, bytes(name.text()));
+            }
+        }
+    }
+
+    private List<HistoryEntry.HistoryName> readHistoryNames(ByteBuffer bb) {
+        int count = bb.getInt();
+        List<HistoryEntry.HistoryName> names = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            names.add(new HistoryEntry.HistoryName(getString(bb), getString(bb)));
+        }
+        return names;
+    }
+
+    private void putHistoryAddress(GrowableBuffer bb, HistoryEntry.HistoryAddress address) {
+        if (address == null) {
+            putAddress(bb, null, null, null, null, null);
+        } else {
+            putAddress(bb, address.street(), address.houseNumber(), address.postcode(),
+                    address.city(), address.country());
+        }
+    }
+
+    private HistoryEntry.HistoryAddress readHistoryAddress(ByteBuffer bb) {
+        return new HistoryEntry.HistoryAddress(getString(bb), getString(bb), getString(bb),
+                getString(bb), getString(bb));
     }
 
     private byte[] encodeRelRec(RelRec r) {
@@ -2422,6 +4069,239 @@ public class ImportService {
         return r;
     }
 
+    private byte[] buildVersionedKey(byte kind, long id, long timestamp, int version) {
+        if (timestamp == 0 && version == 0) {
+            return buildPoiKey(kind, id);
+        }
+        return ByteBuffer.allocate(1 + 8 + 8 + 4)
+                .put(kind)
+                .putLong(id)
+                .putLong(timestamp)
+                .putInt(version)
+                .array();
+    }
+
+    private byte[] buildEntityVersionKey(long id, long timestamp) {
+        return ByteBuffer.allocate(16).putLong(id).putLong(timestamp).array();
+    }
+
+    private long entityTimestampSeconds(OsmEntity entity) {
+        OsmMetadata metadata = entity.getMetadata();
+        if (metadata == null || metadata.getTimestamp() <= 0) {
+            throw new IllegalStateException("Historical import requires timestamp metadata for OSM "
+                    + EntityKey.typeName(EntityKey.fromKind(entity instanceof OsmNode ? 'N' : entity instanceof OsmWay ? 'W' : 'R'))
+                    + " " + entity.getId() + ". Use a .osh.pbf produced with metadata enabled.");
+        }
+        return metadata.getTimestamp() / 1000L;
+    }
+
+    private int entityVersion(OsmEntity entity) {
+        OsmMetadata metadata = entity.getMetadata();
+        return metadata == null ? 0 : metadata.getVersion();
+    }
+
+    private boolean isVisible(OsmEntity entity) {
+        OsmMetadata metadata = entity.getMetadata();
+        return metadata == null || metadata.isVisible();
+    }
+
+    private byte[] encodePoiVersionRec(PoiVersionRec rec) {
+        boolean hasNodes = rec.nodeIds != null;
+        byte flags = (byte) ((rec.visible ? 1 : 0) | (rec.candidate ? 2 : 0) | (hasNodes ? 4 : 0));
+        GrowableBuffer bb = new GrowableBuffer();
+        bb.put(flags);
+        bb.putInt(rec.version);
+        if (!rec.candidate) {
+            return bb.array();
+        }
+        bb.putDouble(rec.lat);
+        bb.putDouble(rec.lon);
+        PoiIndexRec r = rec.rec != null ? rec.rec : new PoiIndexRec();
+        putBytes(bb, bytes(r.type));
+        putBytes(bb, bytes(r.subtype));
+        putNameData(bb, r.names);
+        putAddress(bb, r.street, r.houseNumber, r.postcode, r.city, r.country);
+        bb.putInt(rec.nodeIds != null ? rec.nodeIds.length : 0);
+        if (rec.nodeIds != null) {
+            for (long nodeId : rec.nodeIds) bb.putLong(nodeId);
+        }
+        return bb.array();
+    }
+
+    private PoiVersionRec decodePoiVersionRec(byte[] b, byte kind, long id, long timestamp) {
+        ByteBuffer bb = ByteBuffer.wrap(b);
+        PoiVersionRec rec = new PoiVersionRec();
+        rec.timestamp = timestamp;
+        byte flags = bb.get();
+        rec.visible = (flags & 1) != 0;
+        rec.candidate = (flags & 2) != 0;
+        rec.version = bb.getInt();
+        if (!rec.candidate) {
+            return rec;
+        }
+        rec.lat = bb.getDouble();
+        rec.lon = bb.getDouble();
+        PoiIndexRec r = new PoiIndexRec();
+        r.kind = kind;
+        r.id = id;
+        r.type = getString(bb);
+        r.subtype = getString(bb);
+        r.names = readNameData(bb);
+        AddressData address = readAddress(bb);
+        r.street = address.street();
+        r.houseNumber = address.houseNumber();
+        r.postcode = address.postcode();
+        r.city = address.city();
+        r.country = address.country();
+        int count = bb.getInt();
+        if (count > 0) {
+            long[] nodeIds = new long[count];
+            for (int i = 0; i < count; i++) nodeIds[i] = bb.getLong();
+            rec.nodeIds = nodeIds;
+        }
+        rec.rec = r;
+        return rec;
+    }
+
+    private byte[] encodeWayVersionRec(WayVersionRec rec) {
+        byte flags = (byte) (rec.visible ? 1 : 0);
+        ByteBuffer bb = ByteBuffer.allocate(1 + 4 + (rec.visible && rec.nodeIds != null ? 4 + rec.nodeIds.length * 8 : 0));
+        bb.put(flags);
+        bb.putInt(rec.version);
+        if (rec.visible && rec.nodeIds != null) {
+            bb.putInt(rec.nodeIds.length);
+            for (long nodeId : rec.nodeIds) bb.putLong(nodeId);
+        }
+        return bb.array();
+    }
+
+    private WayVersionRec decodeWayVersionRec(byte[] b, long timestamp) {
+        ByteBuffer bb = ByteBuffer.wrap(b);
+        WayVersionRec rec = new WayVersionRec();
+        rec.timestamp = timestamp;
+        byte flags = bb.get();
+        rec.visible = (flags & 1) != 0;
+        rec.version = bb.getInt();
+        if (rec.visible) {
+            int count = bb.getInt();
+            if (count > 0) {
+                long[] nodeIds = new long[count];
+                for (int i = 0; i < count; i++) nodeIds[i] = bb.getLong();
+                rec.nodeIds = nodeIds;
+            }
+        }
+        return rec;
+    }
+
+    private byte[] encodeNodeVersionRec(NodeVersionRec rec) {
+        byte flags = (byte) (rec.visible ? 1 : 0);
+        ByteBuffer bb = ByteBuffer.allocate(1 + 4 + (rec.visible ? 16 : 0));
+        bb.put(flags);
+        bb.putInt(rec.version);
+        if (rec.visible) {
+            bb.putDouble(rec.lat);
+            bb.putDouble(rec.lon);
+        }
+        return bb.array();
+    }
+
+    private NodeVersionRec decodeNodeVersionRec(byte[] b, long timestamp) {
+        ByteBuffer bb = ByteBuffer.wrap(b);
+        NodeVersionRec rec = new NodeVersionRec();
+        rec.timestamp = timestamp;
+        byte flags = bb.get();
+        rec.visible = (flags & 1) != 0;
+        rec.version = bb.getInt();
+        if (rec.visible) {
+            rec.lat = bb.getDouble();
+            rec.lon = bb.getDouble();
+        }
+        return rec;
+    }
+
+    private byte[] encodeRelVersionRec(RelVersionRec rec) {
+        byte[] payload = rec.candidate ? encodeRelRec(rec.rec) : new byte[0];
+        ByteBuffer bb = ByteBuffer.allocate(1 + 4 + 4 + payload.length);
+        bb.put((byte) ((rec.visible ? 1 : 0) | (rec.candidate ? 2 : 0)));
+        bb.putInt(rec.version);
+        bb.putInt(payload.length);
+        if (payload.length > 0) bb.put(payload);
+        return bb.array();
+    }
+
+    private RelVersionRec decodeRelVersionRec(byte[] b, long relId, long timestamp) {
+        ByteBuffer bb = ByteBuffer.wrap(b);
+        RelVersionRec rec = new RelVersionRec();
+        rec.timestamp = timestamp;
+        byte flags = bb.get();
+        rec.visible = (flags & 1) != 0;
+        rec.candidate = (flags & 2) != 0;
+        rec.version = bb.getInt();
+        int length = bb.getInt();
+        if (length > 0) {
+            byte[] payload = new byte[length];
+            bb.get(payload);
+            rec.rec = decodeRelRec(payload, relId);
+        }
+        return rec;
+    }
+
+    private List<HistoryEntry.HistoryName> toHistoryNames(List<NameData> names) {
+        List<HistoryEntry.HistoryName> result = new ArrayList<>();
+        if (names != null) {
+            for (NameData name : names) {
+                result.add(new HistoryEntry.HistoryName(name.lang(), name.text()));
+            }
+        }
+        return result;
+    }
+
+    private HistoryEntry.HistoryAddress toHistoryAddress(PoiIndexRec rec) {
+        if (rec.street == null && rec.houseNumber == null && rec.postcode == null
+                && rec.city == null && rec.country == null) {
+            return null;
+        }
+        return new HistoryEntry.HistoryAddress(rec.street, rec.houseNumber, rec.postcode, rec.city, rec.country);
+    }
+
+    private List<NameData> toNameData(List<HistoryEntry.HistoryName> names) {
+        List<NameData> result = new ArrayList<>();
+        if (names != null) {
+            for (HistoryEntry.HistoryName name : names) {
+                result.add(new NameData(name.lang(), name.text()));
+            }
+        }
+        return result;
+    }
+
+    private AddressData toAddressData(HistoryEntry.HistoryAddress address) {
+        if (address == null) return null;
+        return new AddressData(address.street(), address.houseNumber(), address.postcode(),
+                address.city(), address.country());
+    }
+
+    private List<HistoryEntry.HistoryHierarchy> toHistoryHierarchy(List<HierarchyCache.SimpleHierarchyItem> hierarchy) {
+        List<HistoryEntry.HistoryHierarchy> result = new ArrayList<>();
+        if (hierarchy != null) {
+            for (HierarchyCache.SimpleHierarchyItem item : hierarchy) {
+                result.add(new HistoryEntry.HistoryHierarchy(item.level(), item.type(), item.name(),
+                        item.osmId(), item.code()));
+            }
+        }
+        return result;
+    }
+
+    private List<HierarchyCache.SimpleHierarchyItem> toSimpleHierarchy(List<HistoryEntry.HistoryHierarchy> hierarchy) {
+        List<HierarchyCache.SimpleHierarchyItem> result = new ArrayList<>();
+        if (hierarchy != null) {
+            for (HistoryEntry.HistoryHierarchy item : hierarchy) {
+                result.add(new HierarchyCache.SimpleHierarchyItem(item.level(), item.type(), item.name(),
+                        item.osmId(), item.code()));
+            }
+        }
+        return result;
+    }
+
     private byte[] buildPoiKey(byte kind, long id) {
         ByteBuffer bb = ByteBuffer.allocate(1 + 8);
         bb.put(kind);
@@ -2438,6 +4318,11 @@ public class ImportService {
     }
 
     private static void putBytes(ByteBuffer bb, byte[] data) {
+        bb.putInt(data.length);
+        if (data.length > 0) bb.put(data);
+    }
+
+    private static void putBytes(GrowableBuffer bb, byte[] data) {
         bb.putInt(data.length);
         if (data.length > 0) bb.put(data);
     }

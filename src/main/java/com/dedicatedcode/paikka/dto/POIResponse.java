@@ -16,6 +16,7 @@
 
 package com.dedicatedcode.paikka.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.util.List;
@@ -25,6 +26,10 @@ public class POIResponse {
     
     @JsonProperty("id")
     private long id;
+
+    @JsonProperty("osm_type")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String osmType;
     
     @JsonProperty("lat")
     private float lat;
@@ -55,6 +60,26 @@ public class POIResponse {
     
     @JsonProperty("boundary")
     private GeoJsonGeometry boundary;
+
+    @JsonProperty("valid_from")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String validFrom;
+
+    @JsonProperty("valid_to")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String validTo;
+
+    @JsonProperty("active")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean active;
+
+    @JsonProperty("history")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private List<HistoryEntryResponse> history;
+
+    @JsonProperty("history_truncated")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean historyTruncated;
     
     // Constructors
     public POIResponse() {}
@@ -92,6 +117,73 @@ public class POIResponse {
     
     public GeoJsonGeometry getBoundary() { return boundary; }
     public void setBoundary(GeoJsonGeometry boundary) { this.boundary = boundary; }
+
+    public String getOsmType() { return osmType; }
+    public void setOsmType(String osmType) { this.osmType = osmType; }
+
+    public String getValidFrom() { return validFrom; }
+    public void setValidFrom(String validFrom) { this.validFrom = validFrom; }
+
+    public String getValidTo() { return validTo; }
+    public void setValidTo(String validTo) { this.validTo = validTo; }
+
+    public Boolean getActive() { return active; }
+    public void setActive(Boolean active) { this.active = active; }
+
+    public List<HistoryEntryResponse> getHistory() { return history; }
+    public void setHistory(List<HistoryEntryResponse> history) { this.history = history; }
+
+    public Boolean getHistoryTruncated() { return historyTruncated; }
+    public void setHistoryTruncated(Boolean historyTruncated) { this.historyTruncated = historyTruncated; }
+
+    public static class HistoryEntryResponse {
+        @JsonProperty("valid_from")
+        private String validFrom;
+
+        @JsonProperty("valid_to")
+        private String validTo;
+
+        @JsonProperty("version")
+        private int version;
+
+        @JsonProperty("type")
+        private String type;
+
+        @JsonProperty("subtype")
+        private String subtype;
+
+        @JsonProperty("lat")
+        private float lat;
+
+        @JsonProperty("lon")
+        private float lon;
+
+        @JsonProperty("names")
+        private Map<String, String> names;
+
+        @JsonProperty("address")
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Map<String, String> address;
+
+        public String getValidFrom() { return validFrom; }
+        public void setValidFrom(String validFrom) { this.validFrom = validFrom; }
+        public String getValidTo() { return validTo; }
+        public void setValidTo(String validTo) { this.validTo = validTo; }
+        public int getVersion() { return version; }
+        public void setVersion(int version) { this.version = version; }
+        public String getType() { return type; }
+        public void setType(String type) { this.type = type; }
+        public String getSubtype() { return subtype; }
+        public void setSubtype(String subtype) { this.subtype = subtype; }
+        public float getLat() { return lat; }
+        public void setLat(float lat) { this.lat = lat; }
+        public float getLon() { return lon; }
+        public void setLon(float lon) { this.lon = lon; }
+        public Map<String, String> getNames() { return names; }
+        public void setNames(Map<String, String> names) { this.names = names; }
+        public Map<String, String> getAddress() { return address; }
+        public void setAddress(Map<String, String> address) { this.address = address; }
+    }
     
     public static class HierarchyItem {
         @JsonProperty("level")

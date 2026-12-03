@@ -26,6 +26,8 @@ public record PaikkaMetadata(
         @JsonProperty("file") List<String> files,
         @JsonProperty("gridLevel") Integer gridLevel,
         @JsonProperty("paikkaVersion") String paikkaVersion,
-        @JsonProperty("geometryFormat") String geometryFormat
+        @JsonProperty("geometryFormat") String geometryFormat,
+        @JsonProperty("historyEnabled") Boolean historyEnabled,
+        @JsonProperty("historySchemaVersion") Integer historySchemaVersion
 ) {
 }

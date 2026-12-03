@@ -20,9 +20,10 @@ import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.dto.GeoJsonGeometry;
 import com.dedicatedcode.paikka.exception.POINotFoundException;
 import com.dedicatedcode.paikka.flatbuffers.Boundary;
+import com.dedicatedcode.paikka.flatbuffers.BoundaryVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
+import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
 import jakarta.annotation.PreDestroy;
-import org.locationtech.jts.io.WKBReader;
 import org.rocksdb.BlockBasedTableConfig;
 import org.rocksdb.BloomFilter;
 import org.rocksdb.Cache;
@@ -157,60 +158,153 @@ public class BoundaryService {
             blockCache = null;
         }
     }
-    
+
     /**
-     * Get boundary geometry by OSM ID.
-     * 
-     * @param osmId OSM relation ID
-     * @return Boundary geometry in GeoJSON format
-     * @throws POINotFoundException if no boundary is found for the given OSM ID
+     * Returns the selected version metadata/geometry without converting through
+     * the public GeoJSON-only method.
      */
-    public GeoJsonGeometry getBoundaryGeometry(long osmId) {
-        logger.debug("Looking up boundary geometry for OSM ID: {}", osmId);
-        
+    public BoundaryVersionInfo getBoundaryVersion(long osmId, Long epochSeconds) {
         if (boundariesDb == null) {
             throw new RuntimeException("Boundaries database not available");
         }
-        
         try {
-            // Convert OSM ID to byte array key
-            byte[] key = longToByteArray(osmId);
-            byte[] data = boundariesDb.get(key);
-            
+            byte[] data = boundariesDb.get(longToByteArray(osmId));
             if (data == null) {
                 throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
             }
-            
-            // Parse the boundary data
-            ByteBuffer buffer = ByteBuffer.wrap(data);
-            Boundary boundary = Boundary.getRootAsBoundary(buffer);
-            
-            if (boundary.geometry() == null) {
+            Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+            SelectedBoundary selected = selectVersion(boundary, epochSeconds);
+            if (selected == null) {
+                return null;
+            }
+            return new BoundaryVersionInfo(selected.validFrom(), selected.validTo(), selected.version(),
+                    selected.level(), selected.name(), selected.code(),
+                    selected.geometry() == null ? null : GeometryHelper.convertJtsToGeoJson(selected.geometry()));
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Database error retrieving boundary", e);
+        }
+    }
+
+    /**
+     * Get boundary geometry by OSM ID, optionally resolving the version active
+     * at the given epoch second.
+     */
+    public GeoJsonGeometry getBoundaryGeometry(long osmId, Long epochSeconds) {
+        logger.debug("Looking up boundary geometry for OSM ID: {} at {}", osmId, epochSeconds);
+
+        if (boundariesDb == null) {
+            throw new RuntimeException("Boundaries database not available");
+        }
+
+        try {
+            byte[] data = boundariesDb.get(longToByteArray(osmId));
+            if (data == null) {
+                throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
+            }
+
+            Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+            SelectedBoundary selected = selectVersion(boundary, epochSeconds);
+            if (selected == null) {
+                throw new POINotFoundException("No boundary version active for OSM ID: " + osmId
+                        + (epochSeconds != null ? " at " + epochSeconds : ""));
+            }
+            if (selected.geometry() == null) {
                 throw new POINotFoundException("No geometry data found for OSM ID: " + osmId);
             }
-            
-            // Extract geometry data
-            Geometry geometry = boundary.geometry();
-            byte[] geometryData = new byte[geometry.dataLength()];
-            for (int i = 0; i < geometry.dataLength(); i++) {
-                geometryData[i] = (byte) geometry.data(i);
-            }
-            
-            // Convert WKB to GeoJSON
-            WKBReader wkbReader = new WKBReader();
-            org.locationtech.jts.geom.Geometry jtsGeometry = wkbReader.read(geometryData);
-            
-            return GeometryHelper.convertJtsToGeoJson(jtsGeometry);
-            
+            return GeometryHelper.convertJtsToGeoJson(selected.geometry());
         } catch (RocksDBException e) {
             logger.error("RocksDB error retrieving boundary for OSM ID {}: {}", osmId, e.getMessage());
             throw new RuntimeException("Database error retrieving boundary", e);
         } catch (POINotFoundException e) {
-            throw e; // Re-throw as-is
+            throw e;
         } catch (Exception e) {
             logger.error("Error retrieving boundary for OSM ID {}: {}", osmId, e.getMessage());
             throw new RuntimeException("Internal error retrieving boundary", e);
         }
+    }
+
+    private SelectedBoundary selectVersion(Boundary boundary, Long epochSeconds) {
+        long epoch = epochSeconds != null ? epochSeconds : System.currentTimeMillis() / 1000L;
+        SelectedBoundary selected = null;
+        if (boundary.validFrom() == 0 || isActive(boundary.validFrom(), boundary.validTo(), epoch)) {
+            selected = new SelectedBoundary(boundary.level(), boundary.name(), boundary.code(),
+                    decodeGeometry(boundary.geometry()), boundary.validFrom(), boundary.validTo(), boundary.version());
+        }
+        BoundaryVersion reusable = new BoundaryVersion();
+        for (int i = 0; i < boundary.historyLength(); i++) {
+            boundary.history(reusable, i);
+            if (isActive(reusable.validFrom(), reusable.validTo(), epoch)) {
+                if (selected == null || reusable.validFrom() >= selected.validFrom()) {
+                    selected = new SelectedBoundary(reusable.level(), reusable.name(), reusable.code(),
+                            decodeGeometry(reusable.geometry()), reusable.validFrom(), reusable.validTo(),
+                            reusable.version());
+                }
+            }
+        }
+        return selected;
+    }
+
+    /**
+     * Returns every stored state for a boundary, oldest first. Used by the
+     * optional geometry history response.
+     */
+    public List<BoundaryVersionInfo> getBoundaryHistory(long osmId) {
+        if (boundariesDb == null) {
+            throw new RuntimeException("Boundaries database not available");
+        }
+        try {
+            byte[] data = boundariesDb.get(longToByteArray(osmId));
+            if (data == null) {
+                throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
+            }
+            Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+            List<BoundaryVersionInfo> result = new ArrayList<>();
+            BoundaryVersion reusable = new BoundaryVersion();
+            for (int i = 0; i < boundary.historyLength(); i++) {
+                boundary.history(reusable, i);
+                result.add(toVersionInfo(reusable.level(), reusable.name(), reusable.code(),
+                        reusable.validFrom(), reusable.validTo(), reusable.version(), reusable.geometry()));
+            }
+            result.add(toVersionInfo(boundary.level(), boundary.name(), boundary.code(),
+                    boundary.validFrom(), boundary.validTo(), boundary.version(), boundary.geometry()));
+            return result;
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Database error retrieving boundary", e);
+        }
+    }
+
+    private BoundaryVersionInfo toVersionInfo(int level, String name, String code,
+                                              long validFrom, long validTo, int version,
+                                              Geometry geometry) {
+        org.locationtech.jts.geom.Geometry jts = decodeGeometry(geometry);
+        return new BoundaryVersionInfo(validFrom, validTo, version, level, name, code,
+                jts == null ? null : GeometryHelper.convertJtsToGeoJson(jts));
+    }
+
+    private boolean isActive(long validFrom, long validTo, long epoch) {
+        return validFrom <= epoch && (validTo == 0 || epoch < validTo);
+    }
+
+    private org.locationtech.jts.geom.Geometry decodeGeometry(Geometry geometry) {
+        if (geometry == null || geometry.dataLength() == 0) return null;
+        byte[] bytes = new byte[geometry.dataLength()];
+        ByteBuffer buffer = geometry.dataAsByteBuffer();
+        if (buffer != null) {
+            buffer.get(bytes);
+        } else {
+            for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) geometry.data(i);
+        }
+        return GeometryCodec.decode((byte) geometry.format(), bytes);
+    }
+
+    private record SelectedBoundary(int level, String name, String code,
+                                    org.locationtech.jts.geom.Geometry geometry,
+                                    long validFrom, long validTo, int version) {
+    }
+
+    public record BoundaryVersionInfo(long validFrom, long validTo, int version,
+                                      int level, String name, String code,
+                                      GeoJsonGeometry geometry) {
     }
     
     /**
