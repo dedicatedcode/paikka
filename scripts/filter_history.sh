@@ -70,8 +70,10 @@ if ! command -v osmium &> /dev/null; then
 fi
 
 if ! osmium fileinfo "$INPUT_FILE" 2>/dev/null | grep -q "With history: yes"; then
-    echo "Warning: '$INPUT_FILE' does not look like an OSM history file." >&2
-    echo "         Use scripts/filter_osm.sh for modern planet-latest files." >&2
+    echo "Error: '$INPUT_FILE' is not an OSM history file (no history metadata)." >&2
+    echo "       Use scripts/filter_osm.sh for modern planet-latest files, or download" >&2
+    echo "       https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf instead." >&2
+    exit 1
 fi
 
 TMP_FILE="$(mktemp "${TMPDIR:-/tmp}/paikka-history-ids.XXXXXX.osm.pbf")"

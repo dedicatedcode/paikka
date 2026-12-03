@@ -8,7 +8,8 @@ set -e # Exit immediately if a command exits with a non-zero status.
 set -o pipefail # The return value of a pipeline is the status of the last command to exit with a non-zero status.
 
 # --- Local Machine Settings ---
-PLANET_URL="https://planet.osm.org/pbf/planet-latest.osm.pbf"
+PLANET_URL_MODERN="https://planet.osm.org/pbf/planet-latest.osm.pbf"
+PLANET_URL_HISTORY="https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf"
 LOCAL_WORK_DIR="$(pwd)" # Use the current directory as the working directory.
 
 # --- Local configuration (optional .env file, e.g. GitHub credentials) ---
@@ -17,8 +18,10 @@ if [ -f "$LOCAL_WORK_DIR/.env" ]; then
     source "$LOCAL_WORK_DIR/.env"
 fi
 
-PBF_INPUT_FILE="planet-latest.osm.pbf"
-PBF_FILTERED_FILE="planet-filtered.pbf"
+PBF_INPUT_FILE_MODERN="planet-latest.osm.pbf"
+PBF_INPUT_FILE_HISTORY="history-latest.osm.pbf"
+PBF_FILTERED_FILE_MODERN="planet-filtered.pbf"
+PBF_FILTERED_FILE_HISTORY="planet-history-filtered.pbf"
 IMPORT_DIR="import"
 DOCKER_IMAGE_DEFAULT="dedicatedcode/paikka:latest"
 DOCKER_IMAGE="${DOCKER_IMAGE:-$DOCKER_IMAGE_DEFAULT}"
@@ -104,6 +107,10 @@ Options:
   --memory SIZE               Max memory for import (env: IMPORT_MEMORY, default: 16G)
   --threads NUM               Threads for import (env: IMPORT_THREADS, default: 10)
   --pbf-file PATH             Use a local PBF file instead of downloading the latest planet file
+  --history                   Import an OSM history extract and store the historical timelines
+                              (env: HISTORY_ENABLED=true). Downloads the full-history planet file,
+                              uses the two-pass history filter and imports with --history.
+                              Requires a Paikka image that supports historical data.
   --docker-image IMAGE        Docker image used for filtering and importing
                               (env: DOCKER_IMAGE, default: dedicatedcode/paikka:latest)
   --no-pull                   Do not pull the Docker image before use; useful for local
@@ -154,6 +161,8 @@ Examples:
      --pbf-file ./new-zealand.osm.pbf --memory 8G --threads 4
   $0 --remote-user deploy --remote-host geo-direkt.dedicatedcode.com --api-token SECRET \\
      --docker-image paikka:test --no-pull
+  $0 --remote-user deploy --remote-host geo-direkt.dedicatedcode.com --api-token SECRET \\
+     --history --clean --memory 24G --threads 8
   $0 --remote-user deploy --remote-host geo-direkt.dedicatedcode.com --api-token SECRET \\
      --post-stats --github-token GH_TOKEN --discussion-number 7
 EOF
@@ -252,6 +261,14 @@ parse_args_and_configure() {
             --threads=*)            IMPORT_THREADS="${1#*=}"; shift ;;
             --pbf-file)             require_flag_value "$1" "${2:-}"; PBF_INPUT_PATH="$2"; shift 2 ;;
             --pbf-file=*)           PBF_INPUT_PATH="${1#*=}"; shift ;;
+            --history)              HISTORY_ENABLED=true; shift ;;
+            --history=*)
+                case "${1#*=}" in
+                    true)  HISTORY_ENABLED=true ;;
+                    false) HISTORY_ENABLED=false ;;
+                    *) echo "Error: Invalid value for --history (expected true or false)"; print_usage; exit 1 ;;
+                esac
+                shift ;;
             --docker-image)         require_flag_value "$1" "${2:-}"; DOCKER_IMAGE="$2"; shift 2 ;;
             --docker-image=*)       DOCKER_IMAGE="${1#*=}"; shift ;;
             --no-pull)              PULL_DOCKER_IMAGE=false; shift ;;
@@ -321,6 +338,13 @@ parse_args_and_configure() {
         print_usage
         exit 1
     fi
+    case "$HISTORY_ENABLED" in
+        true)  PLANET_URL="$PLANET_URL_HISTORY"; PBF_INPUT_FILE="$PBF_INPUT_FILE_HISTORY"; PBF_FILTERED_FILE="$PBF_FILTERED_FILE_HISTORY" ;;
+        false) PLANET_URL="$PLANET_URL_MODERN"; PBF_INPUT_FILE="$PBF_INPUT_FILE_MODERN"; PBF_FILTERED_FILE="$PBF_FILTERED_FILE_MODERN" ;;
+        *) echo "Error: HISTORY_ENABLED must be 'true' or 'false' (got '$HISTORY_ENABLED')"; exit 1 ;;
+    esac
+    log "Import mode: $( [ "$HISTORY_ENABLED" = "true" ] && echo "historical (names, categories and geometry over time)" || echo "modern (current state only)" )"
+
     REMOTE_DOCKER_IMAGE="${REMOTE_DOCKER_IMAGE:-$DOCKER_IMAGE}"
     if [ -n "$PBF_INPUT_PATH" ] && [ ! -f "$PBF_INPUT_PATH" ]; then
         echo "Error: PBF file not found: $PBF_INPUT_PATH"
@@ -486,11 +510,16 @@ local_filter_pbf() {
         filter_input_path="$DOWNLOAD_DIR/$PBF_INPUT_FILE"
     fi
 
+    local filter_command="prepare"
+    if [ "$HISTORY_ENABLED" = "true" ]; then
+        filter_command="prepare-history"
+    fi
+
     filter_start_ts=$(date +%s)
     if [ -n "$PBF_INPUT_PATH" ]; then
-        sudo docker run --rm -v "$INPUT_DIR":/input -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" prepare "/input/$INPUT_FILE" "/data/$PBF_FILTERED_FILE"
+        sudo docker run --rm -v "$INPUT_DIR":/input -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/input/$INPUT_FILE" "/data/$PBF_FILTERED_FILE"
     else
-        sudo docker run --rm -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" prepare "/data/$PBF_INPUT_FILE" "/data/$PBF_FILTERED_FILE"
+        sudo docker run --rm -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/data/$PBF_INPUT_FILE" "/data/$PBF_FILTERED_FILE"
     fi
     filter_end_ts=$(date +%s)
 
@@ -505,10 +534,15 @@ local_filter_pbf() {
 ###
 local_create_import_bundle() {
     log "LOCAL: Creating import bundle with $IMPORT_MEMORY memory and $IMPORT_THREADS threads"
+    local history_args=()
+    if [ "$HISTORY_ENABLED" = "true" ]; then
+        history_args=(--history)
+    fi
         sudo docker run --rm -e HISTORY_ENABLED="$HISTORY_ENABLED" -v "$DOWNLOAD_DIR":/download -v "$IMPORT_DATA_DIR":/import "$DOCKER_IMAGE" import \
           --memory "$IMPORT_MEMORY" \
           --initial-memory "$IMPORT_INITIAL_MEMORY" \
           --threads "$IMPORT_THREADS" \
+          "${history_args[@]}" \
           --data-dir "/import/" \
           "/download/$PBF_FILTERED_FILE" 2>&1 | tee "$DOWNLOAD_DIR/$IMPORT_LOG_FILE_NAME"
 
