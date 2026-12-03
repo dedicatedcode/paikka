@@ -453,6 +453,10 @@ record_filter_stats() {
     STATS_FILTER_DURATION="$duration_seconds"
 
     if command -v jq >/dev/null 2>&1; then
+        local history_flag="false"
+        if [ "$HISTORY_ENABLED" = "true" ]; then
+            history_flag="true"
+        fi
         jq -cn \
             --arg step "filter" \
             --arg input_file "$STATS_FILTER_INPUT_NAME" \
@@ -460,7 +464,8 @@ record_filter_stats() {
             --arg output_file "$STATS_FILTER_OUTPUT_NAME" \
             --argjson output_size "$STATS_FILTER_OUTPUT_SIZE" \
             --argjson duration_seconds "$STATS_FILTER_DURATION" \
-            '{step: $step, input_file: $input_file, input_size: $input_size, output_file: $output_file, output_size: $output_size, duration_seconds: $duration_seconds}' \
+            --argjson history "$history_flag" \
+            '{step: $step, input_file: $input_file, input_size: $input_size, output_file: $output_file, output_size: $output_size, duration_seconds: $duration_seconds, history: $history}' \
             >> "$DOWNLOAD_DIR/$STATS_FILE_NAME" \
             || echo "WARNING: Could not append filter statistics to $DOWNLOAD_DIR/$STATS_FILE_NAME" >&2
     fi
@@ -893,12 +898,35 @@ gather_system_info() {
 ###
 build_stats_report() {
     local data_version="unknown" paikka_version="unknown" grid_level="unknown" result_line
+    local history_enabled="$HISTORY_ENABLED" history_schema="" history_value="no"
     local metadata_file="$IMPORT_DATA_DIR/paikka_metadata.json"
 
     if [ -f "$metadata_file" ] && command -v jq >/dev/null 2>&1; then
         data_version=$(jq -r '.dataVersion // "unknown"' "$metadata_file" 2>/dev/null || echo "unknown")
         paikka_version=$(jq -r '.paikkaVersion // "unknown"' "$metadata_file" 2>/dev/null || echo "unknown")
         grid_level=$(jq -r '.gridLevel // "unknown"' "$metadata_file" 2>/dev/null || echo "unknown")
+        if jq -e 'has("historyEnabled")' "$metadata_file" >/dev/null 2>&1; then
+            local meta_history
+            meta_history=$(jq -r '.historyEnabled | tostring' "$metadata_file" 2>/dev/null)
+            if [ -n "$meta_history" ]; then
+                history_enabled="$meta_history"
+            fi
+        fi
+        if jq -e 'has("historySchemaVersion")' "$metadata_file" >/dev/null 2>&1; then
+            local meta_schema
+            meta_schema=$(jq -r '.historySchemaVersion | tostring' "$metadata_file" 2>/dev/null)
+            if [ -n "$meta_schema" ]; then
+                history_schema="$meta_schema"
+            fi
+        fi
+    fi
+
+    if [ "$history_enabled" = "true" ]; then
+        if [ -n "$history_schema" ] && [ "$history_schema" != "0" ]; then
+            history_value="yes (schema ${history_schema})"
+        else
+            history_value="yes"
+        fi
     fi
 
     result_line=$(sed 's/|/\\|/g' <<< "${STATS_OUTCOME_LINE#IMPORT OUTCOME: }")
@@ -919,6 +947,7 @@ build_stats_report() {
 | Import threads | ${IMPORT_THREADS} |
 | Paikka version | ${paikka_version} (image \`${DOCKER_IMAGE}\`) |
 | Grid level | ${grid_level} |
+| History | \`${history_value}\` |
 | CPU | ${STATS_CPU} · ${STATS_CPU_CORES} cores |
 | RAM | ${STATS_RAM} |
 | OS | ${STATS_OS} · kernel ${STATS_KERNEL} |
