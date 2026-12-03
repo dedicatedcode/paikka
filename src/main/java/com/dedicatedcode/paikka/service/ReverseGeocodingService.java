@@ -158,19 +158,6 @@ public class ReverseGeocodingService {
         }
     }
 
-    /**
-     * Find nearby POIs to the given coordinates.
-     *
-     * @param lat Latitude in degrees
-     * @param lon Longitude in degrees
-     * @param lang Language code for localized names
-     * @param limit Maximum number of results to return
-     * @return List of POI information with hierarchy
-     */
-    public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit) {
-        return findNearbyPOIs(lat, lon, lang, limit, null, HistoryMode.NONE);
-    }
-
     public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit,
                                             Long epochSeconds, HistoryMode historyMode) {
         HistoryMode mode = historyMode == null ? HistoryMode.NONE : historyMode;
@@ -178,11 +165,11 @@ public class ReverseGeocodingService {
                 lat, lon, lang, limit, epochSeconds, mode);
 
         long requestStart = System.nanoTime();
-        long poiLoadNanos = 0;
-        long buildingLookupNanos = 0;
-        int searchedShardCount = 0;
-        int buildingShardCount = 0;
-        int indexedBuildingCount = 0;
+        long poiLoadNanos;
+        long buildingLookupNanos;
+        int searchedShardCount;
+        int buildingShardCount;
+        int indexedBuildingCount;
 
         try {
             if (shardsDb == null) {
@@ -618,7 +605,7 @@ public class ReverseGeocodingService {
         response.setDistanceKm(Math.round(distance * 100.0) / 100.0);
 
         Map<String, String> poiNames = poi.names();
-        String displayName = null;
+        String displayName;
 
         logger.debug("POI {} has {} names", poi.id(), poiNames.size());
 
@@ -816,13 +803,6 @@ public class ReverseGeocodingService {
     }
 
     record POIWithDistance(POIData poi, double distance) {
-    }
-
-    /**
-     * Build the geometry URL using the configured base URL and current data version.
-     */
-    private String buildGeometryUrl(long osmId) {
-        return buildGeometryUrl(osmId, null);
     }
 
     private String buildGeometryUrl(long osmId, Long epochSeconds) {

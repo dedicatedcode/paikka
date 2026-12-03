@@ -40,11 +40,6 @@ class ImportStatistics {
         this.tmpBuildingGridBytes = buildingGrid;
     }
 
-    public enum Pass {
-        ONE,
-        TWO
-    }
-
     public enum Stage {
         PASS("Pass"),
         PROCESSING_POIS_SHARDING("Processing POI-Shards"),
@@ -318,10 +313,6 @@ class ImportStatistics {
         addressNodesFound.incrementAndGet();
     }
 
-    public void incrementAddressNodesWithBuildingType() {
-        addressNodesWithBuildingType.incrementAndGet();
-    }
-
     public void resetBoundaryPhaseEntitiesRead() {
         boundaryPhaseEntitiesRead.set(0);
     }
@@ -548,7 +539,7 @@ class ImportStatistics {
         String ex = (e != null) ? e.getClass().getSimpleName() : "Exception";
         String bucketKey = safePhase + "|" + safeKind + "|" + safeOp + "|" + ex;
 
-        errorBuckets.computeIfAbsent(bucketKey, k -> new AtomicLong(0)).incrementAndGet();
+        errorBuckets.computeIfAbsent(bucketKey, _ -> new AtomicLong(0)).incrementAndGet();
 
         if (errorSamples.size() < ERROR_SAMPLE_LIMIT) {
             String msg = (e != null ? e.getMessage() : null);
@@ -670,7 +661,7 @@ class ImportStatistics {
                         total = getNodesFound() + getWaysProcessed();
                     }
                     double percentage = total > 0 ? (double) getPoisProcessed() / total * 100.0 : 0.0;
-                    percentage = Math.max(0.0, Math.min(100.0, percentage));
+                    percentage = Math.clamp(percentage, 0.0, 100.0);
 
                     sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mProcessing POIs & Sharding\033[0m", formatTime(elapsed)));
                     sb.append(String.format(" │ \033[32mPOI Index Rec Read:\033[0m %s \033[33m%s\033[0m", formatCompactNumber(getPoiIndexRecRead()), isPoiIndexRecReadDone() ? "(done)" : String.format("(%s/s)", formatCompactRate(poisReadSec))));
@@ -876,7 +867,7 @@ class ImportStatistics {
         long items = getQueueItems();
         long cap = getQueueCapacity();
         if (cap > 0) {
-            long pct = Math.max(0, Math.min(100, items * 100 / cap));
+            long pct = Math.clamp(items * 100 / cap, 0, 100);
             return String.format("%s/%s (%d%%)", formatCompactNumber(items), formatCompactNumber(cap), pct);
         }
         return formatCompactNumber(items);
@@ -908,10 +899,6 @@ class ImportStatistics {
 
     public void printPhaseHeader(String phase) {
         System.out.println("\n\033[1;36m" + "─".repeat(80) + "\n" + phase + "\n" + "─".repeat(80) + "\033[0m");
-    }
-
-    public void printSuccess() {
-        System.out.println("\n\033[1;32m" + "=".repeat(80) + "\n" + centerText("IMPORT COMPLETED SUCCESSFULLY") + "\n" + "=".repeat(80) + "\033[0m");
     }
 
     public void printError(String message) {

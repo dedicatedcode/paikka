@@ -43,11 +43,6 @@ public record HistoryEntry(
         return validFrom <= epochSeconds && (validTo == 0 || epochSeconds < validTo);
     }
 
-    public boolean isActiveNow() {
-        long now = System.currentTimeMillis() / 1000L;
-        return validFrom <= now && (validTo == 0 || now < validTo);
-    }
-
     public HistoryEntry withValidity(long newValidFrom, long newValidTo) {
         return new HistoryEntry(newValidFrom, newValidTo, version, lat, lon, type, subtype,
                 names, address, hierarchy, boundary);

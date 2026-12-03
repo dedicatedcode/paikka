@@ -158,17 +158,6 @@ public class BoundaryService {
             blockCache = null;
         }
     }
-    
-    /**
-     * Get boundary geometry by OSM ID.
-     * 
-     * @param osmId OSM relation ID
-     * @return Boundary geometry in GeoJSON format
-     * @throws POINotFoundException if no boundary is found for the given OSM ID
-     */
-    public GeoJsonGeometry getBoundaryGeometry(long osmId) {
-        return getBoundaryGeometry(osmId, null);
-    }
 
     /**
      * Returns the selected version metadata/geometry without converting through

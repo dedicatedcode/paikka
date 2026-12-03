@@ -19,6 +19,7 @@ package com.dedicatedcode.paikka.service.history;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -41,10 +42,7 @@ public final class HistoryTimeline {
             return empty();
         }
         List<HistoryEntry> sorted = new ArrayList<>(entries);
-        sorted.sort((a, b) -> {
-            int byTime = Long.compare(a.validFrom(), b.validFrom());
-            return byTime != 0 ? byTime : Integer.compare(a.version(), b.version());
-        });
+        sorted.sort(Comparator.comparingLong(HistoryEntry::validFrom).thenComparingInt(HistoryEntry::version));
         return new HistoryTimeline(Collections.unmodifiableList(sorted));
     }
 

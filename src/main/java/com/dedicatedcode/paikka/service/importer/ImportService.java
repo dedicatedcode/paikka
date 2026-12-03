@@ -111,7 +111,7 @@ public class ImportService {
         importData(pbfFilePaths, dataDir, null);
     }
 
-    public void importData(List<String> pbfFilePaths, String dataDir, String scratchDir) throws Exception {
+    public void importData(List<String> pbfFilePaths, String dataDir, String scratchDir) {
         long totalStartTime = System.currentTimeMillis();
         printHeader(pbfFilePaths, dataDir);
 
@@ -249,9 +249,9 @@ public class ImportService {
 
                 if (config.getImportConfiguration().isHistoryEnabled()) {
                     runHistoricalImport(pbfPaths, shardsDb, boundariesDb, buildingsDb, appendBuildingDb,
-                            gridIndexDb, buildingGridIndexDb, nodeCache, wayIndexDb, neededBoundaryWaysDb,
-                            neededNodesDb, relIndexDb, poiIndexDb, appendDb, poiVersionDb, wayVersionDb,
-                            relVersionDb, nodeVersionDb, stats);
+                                        gridIndexDb, neededBoundaryWaysDb,
+                                        neededNodesDb, poiIndexDb, appendDb, poiVersionDb, wayVersionDb,
+                                        relVersionDb, nodeVersionDb, stats);
                 } else {
                     // PASS 1: Discovery & Indexing
                     stats.printPhaseHeader("PASS 1: Discovery & Indexing");
@@ -348,12 +348,8 @@ public class ImportService {
                                      RocksDB buildingsDb,
                                      RocksDB appendBuildingDb,
                                      RocksDB gridIndexDb,
-                                     RocksDB buildingGridIndexDb,
-                                     RocksDB nodeCache,
-                                     RocksDB wayIndexDb,
                                      RocksDB neededBoundaryWaysDb,
                                      RocksDB neededNodesDb,
-                                     RocksDB relIndexDb,
                                      RocksDB poiIndexDb,
                                      RocksDB appendDb,
                                      RocksDB poiVersionDb,
@@ -479,7 +475,7 @@ public class ImportService {
                                     if (hasAddressTags(node)) stats.incrementAddressNodesFound();
                                 }
                                 poiWriter.put(buildVersionedKey((byte) 'N', id, timestamp, version),
-                                        encodePoiVersionRec(rec, (byte) 'N', id));
+                                        encodePoiVersionRec(rec));
                             }
                             lastCandidate = candidate;
                         } else if (type == EntityType.Way) {
@@ -507,7 +503,7 @@ public class ImportService {
                                     stats.incrementWaysProcessed();
                                 }
                                 poiWriter.put(buildVersionedKey((byte) 'W', id, timestamp, version),
-                                        encodePoiVersionRec(rec, (byte) 'W', id));
+                                        encodePoiVersionRec(rec));
                             }
                             lastCandidate = candidate;
                         } else if (type == EntityType.Relation) {
@@ -717,7 +713,7 @@ public class ImportService {
                 long id = bytesToLong(key, 1);
                 if (kind != currentKind || id != currentId) {
                     if (!versions.isEmpty()) {
-                        buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter, stats);
+                        buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
                         stats.incrementHistoryGroupsProcessed();
                         versions.clear();
                     }
@@ -729,7 +725,7 @@ public class ImportService {
                 it.next();
             }
             if (!versions.isEmpty()) {
-                buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter, stats);
+                buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
                 stats.incrementHistoryGroupsProcessed();
             }
             indexWriter.flush();
@@ -742,8 +738,7 @@ public class ImportService {
                                           long id,
                                           List<PoiVersionRec> versions,
                                           RocksDB nodeVersionDb,
-                                          RocksBatchWriter indexWriter,
-                                          ImportStatistics stats) throws Exception {
+                                          RocksBatchWriter indexWriter) throws Exception {
         versions.sort(Comparator.comparingLong((PoiVersionRec v) -> v.timestamp)
                 .thenComparingInt(v -> v.version));
         Map<Long, PoiVersionRec> events = new java.util.TreeMap<>();
@@ -837,7 +832,7 @@ public class ImportService {
                                              RocksDB nodeVersionDb) {
         if (toExclusive <= fromExclusive) return List.of();
         byte[] start = new byte[16];
-        ByteBuffer.wrap(start).putLong(nodeId).putLong(fromExclusive == Long.MAX_VALUE ? Long.MAX_VALUE : fromExclusive + 1);
+        ByteBuffer.wrap(start).putLong(nodeId).putLong(fromExclusive + 1);
         List<Long> result = new ArrayList<>();
         try {
             RocksIterator it = historicalNodeTimelineIterator;
@@ -1001,7 +996,7 @@ public class ImportService {
                 if (id != currentId) {
                     if (!versions.isEmpty()) {
                         stats.incrementBoundariesProcessed();
-                        storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb, stats);
+                        storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
                         versions.clear();
                     }
                     currentId = id;
@@ -1011,7 +1006,7 @@ public class ImportService {
             }
             if (!versions.isEmpty()) {
                 stats.incrementBoundariesProcessed();
-                storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb, stats);
+                storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
             }
             boundariesWriter.flush();
         } finally {
@@ -1107,7 +1102,7 @@ public class ImportService {
                                             RocksDB wayVersionDb) {
         if (toExclusive <= fromExclusive) return List.of();
         byte[] start = new byte[16];
-        ByteBuffer.wrap(start).putLong(wayId).putLong(fromExclusive == Long.MAX_VALUE ? Long.MAX_VALUE : fromExclusive + 1);
+        ByteBuffer.wrap(start).putLong(wayId).putLong(fromExclusive + 1);
         List<Long> result = new ArrayList<>();
         try {
             RocksIterator it = historicalWayTimelineIterator;
@@ -1173,15 +1168,14 @@ public class ImportService {
     private void storeBoundaryTimeline(long osmId,
                                        List<BoundaryVersionData> timeline,
                                        RocksBatchWriter boundariesWriter,
-                                       RocksDB gridIndexDb,
-                                       ImportStatistics stats) throws Exception {
+                                       RocksDB gridIndexDb) throws Exception {
         if (timeline.isEmpty()) return;
         BoundaryVersionData last = timeline.getLast();
         FlatBufferBuilder fbb = new FlatBufferBuilder(Math.max(1024, timeline.size() * 2048));
 
         int[] historyOffsets = new int[Math.max(0, timeline.size() - 1)];
         for (int i = 0; i < historyOffsets.length; i++) {
-            historyOffsets[i] = serializeBoundaryVersion(fbb, timeline.get(i), false);
+            historyOffsets[i] = serializeBoundaryVersion(fbb, timeline.get(i));
         }
         int historyVector = Boundary.createHistoryVector(fbb, historyOffsets);
 
@@ -1221,8 +1215,8 @@ public class ImportService {
         boundariesWriter.put(s2Helper.longToByteArray(osmId), fbb.sizedByteArray());
     }
 
-    private int serializeBoundaryVersion(FlatBufferBuilder fbb, BoundaryVersionData version, boolean computeMir) {
-        BoundaryBoxes boxes = boundaryBoxes(version.geometry(), computeMir);
+    private int serializeBoundaryVersion(FlatBufferBuilder fbb, BoundaryVersionData version) {
+        BoundaryBoxes boxes = boundaryBoxes(version.geometry(), false);
         EncodedGeometry encoded = GeometryCodec.encode(version.geometry());
         int geomDataOffset = Geometry.createDataVector(fbb, encoded.data());
         int geomOffset = Geometry.createGeometry(fbb, geomDataOffset, encoded.format());
@@ -1292,7 +1286,7 @@ public class ImportService {
 
     private void processBuildingBoundariesHistorical(RocksDB poiIndexDb,
                                                       RocksDB appendBuildingDb,
-                                                      ImportStatistics stats) throws Exception {
+                                                      ImportStatistics stats) {
         AtomicReference<Map<Long, List<BuildingData>>> shardBufferRef = new AtomicReference<>(new ConcurrentHashMap<>());
         Runnable flushTask = () -> {
             try {
@@ -1365,7 +1359,7 @@ public class ImportService {
                                             RocksDB boundariesDb,
                                             RocksDB poiIndexDb,
                                             RocksDB gridIndexDb,
-                                            ImportStatistics stats) throws Exception {
+                                            ImportStatistics stats) {
         AtomicReference<Map<Long, List<PoiData>>> shardBufferRef = new AtomicReference<>(new ConcurrentHashMap<>());
         Runnable flushTask = () -> {
             try {
@@ -1409,7 +1403,7 @@ public class ImportService {
                 List<HistoryEntry> resolvedTimeline = new ArrayList<>(rec.timeline.size());
                 for (HistoryEntry entry : rec.timeline) {
                     List<HierarchyCache.SimpleHierarchyItem> hierarchy =
-                            hierarchyCache.resolve((double) entry.lon(), (double) entry.lat(), entry.validFrom());
+                            hierarchyCache.resolve(entry.lon(), entry.lat(), entry.validFrom());
                     resolvedTimeline.add(new HistoryEntry(entry.validFrom(), entry.validTo(), entry.version(),
                             entry.lat(), entry.lon(), entry.type(), entry.subtype(), entry.names(),
                             entry.address(), toHistoryHierarchy(hierarchy), entry.boundary()));
@@ -3450,12 +3444,6 @@ public class ImportService {
     private record PoiData(long id, double lat, double lon, String type, String subtype, List<NameData> names,
                            AddressData address, List<HierarchyCache.SimpleHierarchyItem> hierarchy,
                            EncodedGeometry boundary, int osmType, List<HistoryEntry> timeline) {
-        PoiData(long id, double lat, double lon, String type, String subtype, List<NameData> names,
-                AddressData address, List<HierarchyCache.SimpleHierarchyItem> hierarchy,
-                EncodedGeometry boundary) {
-            this(id, lat, lon, type, subtype, names, address, hierarchy, boundary,
-                    EntityKey.UNKNOWN, List.of());
-        }
     }
 
     private record NameData(String lang, String text) {
@@ -3981,16 +3969,6 @@ public class ImportService {
                 names, address, hierarchy, geometry);
     }
 
-    private void putNameData(ByteBuffer bb, List<NameData> names) {
-        bb.putInt(names != null ? names.size() : 0);
-        if (names != null) {
-            for (NameData name : names) {
-                putBytes(bb, bytes(name.lang()));
-                putBytes(bb, bytes(name.text()));
-            }
-        }
-    }
-
     private void putNameData(GrowableBuffer bb, List<NameData> names) {
         bb.putInt(names != null ? names.size() : 0);
         if (names != null) {
@@ -4008,15 +3986,6 @@ public class ImportService {
             names.add(new NameData(getString(bb), getString(bb)));
         }
         return names;
-    }
-
-    private void putAddress(ByteBuffer bb, String street, String houseNumber, String postcode,
-                            String city, String country) {
-        putBytes(bb, bytes(street));
-        putBytes(bb, bytes(houseNumber));
-        putBytes(bb, bytes(postcode));
-        putBytes(bb, bytes(city));
-        putBytes(bb, bytes(country));
     }
 
     private void putAddress(GrowableBuffer bb, String street, String houseNumber, String postcode,
@@ -4136,7 +4105,7 @@ public class ImportService {
         return metadata == null || metadata.isVisible();
     }
 
-    private byte[] encodePoiVersionRec(PoiVersionRec rec, byte kind, long id) {
+    private byte[] encodePoiVersionRec(PoiVersionRec rec) {
         boolean hasNodes = rec.nodeIds != null;
         byte flags = (byte) ((rec.visible ? 1 : 0) | (rec.candidate ? 2 : 0) | (hasNodes ? 4 : 0));
         GrowableBuffer bb = new GrowableBuffer();

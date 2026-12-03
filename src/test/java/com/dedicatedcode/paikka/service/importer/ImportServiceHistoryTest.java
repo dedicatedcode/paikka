@@ -161,7 +161,7 @@ class ImportServiceHistoryTest {
     }
 
     @Test
-    void reverseDateQueryUsesHistoricalState() throws Exception {
+    void reverseDateQueryUsesHistoricalState() {
         BuildingService buildingService = new BuildingService(config, s2Helper);
         ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
 
@@ -185,7 +185,7 @@ class ImportServiceHistoryTest {
     }
 
     @Test
-    void mergedHistoryModeFoldsShortLivedState() throws Exception {
+    void mergedHistoryModeFoldsShortLivedState() {
         BuildingService buildingService = new BuildingService(config, s2Helper);
         ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
 
@@ -210,7 +210,7 @@ class ImportServiceHistoryTest {
     }
 
     @Test
-    void buildingContainmentUsesVersionActiveAtDate() throws Exception {
+    void buildingContainmentUsesVersionActiveAtDate() {
         BuildingService buildingService = new BuildingService(config, s2Helper);
         BuildingService.BuildingInfo old = buildingService.getBuildingInfo(43.7305, 7.4205,
                 epoch("2012-01-01T00:00:00Z"));

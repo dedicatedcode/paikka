@@ -37,15 +37,6 @@ public record EntityKey(int osmType, long id) {
         };
     }
 
-    public static char toKind(int osmType) {
-        return switch (osmType) {
-            case NODE -> 'N';
-            case WAY -> 'W';
-            case RELATION -> 'R';
-            default -> '?';
-        };
-    }
-
     public static String typeName(int osmType) {
         return switch (osmType) {
             case NODE -> "node";

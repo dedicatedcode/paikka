@@ -57,7 +57,7 @@ public class HierarchyCache {
     }
 
     public List<SimpleHierarchyItem> resolve(Double lon, Double lat) {
-        return resolve((double) lon, (double) lat, System.currentTimeMillis() / 1000L);
+        return resolve(lon, lat, System.currentTimeMillis() / 1000L);
     }
 
     public List<SimpleHierarchyItem> resolve(double lon, double lat, long epochSeconds) {

@@ -243,19 +243,6 @@ public class BuildingService {
         }
     }
 
-    public BuildingInfo getBuildingById(long osmId, long shardId, Long epochSeconds) {
-        try (BuildingLookupContext context = newLookupContext()) {
-            return getBuildingById(osmId, shardId, epochSeconds, context);
-        }
-    }
-
-    /**
-     * Get a building by its OSM ID, reusing a request-scoped lookup context.
-     */
-    public BuildingInfo getBuildingById(long osmId, long shardId, BuildingLookupContext context) {
-        return getBuildingById(osmId, shardId, null, context);
-    }
-
     public BuildingInfo getBuildingById(long osmId, long shardId, Long epochSeconds, BuildingLookupContext context) {
         if (buildingsDb == null) {
             logger.debug("Buildings database not initialized");
@@ -393,10 +380,6 @@ public class BuildingService {
             return new BuildingShardIndex(buildingList, count, envelopes, unsupported, estimatedBytes);
         }
 
-        private Building findContaining(Point point) {
-            return findContaining(point, null);
-        }
-
         private Building findContaining(Point point, Long epochSeconds) {
             double x = point.getX();
             double y = point.getY();
@@ -449,10 +432,6 @@ public class BuildingService {
                 }
             }
             return null;
-        }
-
-        private Building findById(long osmId) {
-            return findById(osmId, null);
         }
 
         private Building findById(long osmId, Long epochSeconds) {
@@ -514,10 +493,6 @@ public class BuildingService {
             }
             return wkb;
         }
-    }
-    
-    private BuildingInfo decodeBuildingInfo(com.dedicatedcode.paikka.flatbuffers.Building building) {
-        return decodeBuildingInfo(building, null);
     }
 
     private BuildingInfo decodeBuildingInfo(com.dedicatedcode.paikka.flatbuffers.Building building, Long epochSeconds) {
