@@ -105,6 +105,9 @@ class ImportStatistics {
     private final AtomicLong boundariesProcessed = new AtomicLong(0);
     private final AtomicLong poisProcessed = new AtomicLong(0);
     private final AtomicLong poiIndexRecRead = new AtomicLong(0);
+    private final AtomicLong poiIndexTotal = new AtomicLong(0);
+    private final AtomicLong historyVersionsRead = new AtomicLong(0);
+    private final AtomicLong historyGroupsProcessed = new AtomicLong(0);
     private final AtomicLong poiIndexEntriesScanned = new AtomicLong(0);
     private final AtomicBoolean poiIndexRecReadDone = new AtomicBoolean(false);
     private final AtomicLong rocksDbWrites = new AtomicLong(0);
@@ -209,6 +212,30 @@ class ImportStatistics {
 
     public long getPoiIndexRecRead() {
         return poiIndexRecRead.get();
+    }
+
+    public long getPoiIndexTotal() {
+        return poiIndexTotal.get();
+    }
+
+    public void setPoiIndexTotal(long total) {
+        poiIndexTotal.set(Math.max(0, total));
+    }
+
+    public long getHistoryVersionsRead() {
+        return historyVersionsRead.get();
+    }
+
+    public void incrementHistoryVersionsRead() {
+        historyVersionsRead.incrementAndGet();
+    }
+
+    public long getHistoryGroupsProcessed() {
+        return historyGroupsProcessed.get();
+    }
+
+    public void incrementHistoryGroupsProcessed() {
+        historyGroupsProcessed.incrementAndGet();
     }
 
     public void incrementPoiIndexRecRead() {
@@ -342,7 +369,7 @@ class ImportStatistics {
 
     private String cleanStepName(String phase) {
         if (phase == null) return "";
-        return phase.replaceFirst("^\\d+(?:\\.\\d+)*:\\s*", "").trim();
+        return phase.replaceFirst("^\\d+(?:\\.\\d+)*[a-zA-Z]?:\\s*", "").trim();
     }
 
     public boolean isRunning() {
@@ -600,6 +627,16 @@ class ImportStatistics {
                     sb.append(String.format(" │ \033[36mQueue:\033[0m %s", formatQueueStatus()));
                     sb.append(String.format(" │ \033[37mThreads:\033[0m %d", getActiveThreads()));
 
+                } else if (phase.contains("Grouping historical")) {
+                    long versionsPerSec = phaseSeconds > 0 ? (long) (getHistoryVersionsRead() / phaseSeconds) : 0;
+                    long groupsPerSec = phaseSeconds > 0 ? (long) (getHistoryGroupsProcessed() / phaseSeconds) : 0;
+                    sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mGrouping Historical Versions\033[0m", formatTime(elapsed)));
+                    sb.append(String.format(" │ \033[32mVersions:\033[0m %s \033[33m(%s/s)\033[0m",
+                                            formatCompactNumber(getHistoryVersionsRead()), formatCompactRate(versionsPerSec)));
+                    sb.append(String.format(" │ \033[34mGroups:\033[0m %s \033[33m(%s/s)\033[0m",
+                                            formatCompactNumber(getHistoryGroupsProcessed()), formatCompactRate(groupsPerSec)));
+                    sb.append(String.format(" │ \033[37mThreads:\033[0m %d", getActiveThreads()));
+
                 } else if (phase.contains("1.3:")) {
                     long boundsPerSec = phaseSeconds > 0 ? (long) (getBoundariesProcessed() / phaseSeconds) : 0;
                     sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mProcessing Admin Boundaries\033[0m", formatTime(elapsed)));
@@ -625,14 +662,23 @@ class ImportStatistics {
                 } else if (phase.contains("2.1")) {
                     long poisPerSec = phaseSeconds > 0 ? (long) (getPoisProcessed() / phaseSeconds) : 0;
                     long poisReadSec = phaseSeconds > 0 ? (long) (getPoiIndexRecRead() / phaseSeconds) : 0;
-                    long totalFromPhase1 = getNodesFound() + getWaysProcessed();
-                    double percentage = totalFromPhase1 > 0 ? (double) getPoisProcessed() / totalFromPhase1 * 100.0 : 0.0;
+                    long total = getPoiIndexTotal();
+                    if (total <= 0) {
+                        total = getPoiIndexRecRead();
+                    }
+                    if (total <= 0) {
+                        total = getNodesFound() + getWaysProcessed();
+                    }
+                    double percentage = total > 0 ? (double) getPoisProcessed() / total * 100.0 : 0.0;
+                    percentage = Math.max(0.0, Math.min(100.0, percentage));
 
                     sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mProcessing POIs & Sharding\033[0m", formatTime(elapsed)));
                     sb.append(String.format(" │ \033[32mPOI Index Rec Read:\033[0m %s \033[33m%s\033[0m", formatCompactNumber(getPoiIndexRecRead()), isPoiIndexRecReadDone() ? "(done)" : String.format("(%s/s)", formatCompactRate(poisReadSec))));
                     sb.append(String.format(" │ \033[32mPOIs Processed:\033[0m %s \033[33m(%s/s)\033[0m", formatCompactNumber(getPoisProcessed()), formatCompactRate(poisPerSec)));
-                    sb.append(String.format(" │ \033[35mProgress:\033[0m %.4f%%", percentage));
-                    sb.append(String.format(" │ \033[36mQueue:\033[0m %s", formatQueueStatus()));
+                    sb.append(String.format(" │ \033[35mProgress:\033[0m %.2f%%", percentage));
+                    if (getQueueCapacity() > 0) {
+                        sb.append(String.format(" │ \033[36mQueue:\033[0m %s", formatQueueStatus()));
+                    }
                     sb.append(String.format(" │ \033[37mThreads:\033[0m %d", getActiveThreads()));
 
                 } else if (phase.contains("2.2")) {
@@ -715,16 +761,23 @@ class ImportStatistics {
         long postProcessingMs = Math.max(0L, getTotalTime() - stepTotalMs);
 
         System.out.println("\n\033[1;37m⏱️  Step Timings:\033[0m");
-        System.out.println("┌────┬──────────────────────────────────────┬──────────────┬────────┐");
-        System.out.printf("│ %-2s │ %-36s │ %12s │ %6s │%n", "#", "Step", "Duration", "Share");
-        System.out.println("├────┼──────────────────────────────────────┼──────────────┼────────┤");
+        int nameWidth = "Step".length();
         for (int step = 1; step <= TOTAL_STEPS; step++) {
-            printTimingRow(String.valueOf(step), getStepName(step), getPhaseDuration(step), totalTime);
+            nameWidth = Math.max(nameWidth, getStepName(step).length());
+        }
+        nameWidth = Math.max(nameWidth, "Setup / compaction / metadata".length());
+        String nameBorder = "─".repeat(nameWidth + 2);
+        System.out.println("┌────┬" + nameBorder + "┬──────────────┬────────┐");
+        System.out.printf("│ %-2s │ %-" + nameWidth + "s │ %12s │ %6s │%n",
+                "#", "Step", "Duration", "Share");
+        System.out.println("├────┼" + nameBorder + "┼──────────────┼────────┤");
+        for (int step = 1; step <= TOTAL_STEPS; step++) {
+            printTimingRow(String.valueOf(step), getStepName(step), getPhaseDuration(step), totalTime, nameWidth);
         }
         if (postProcessingMs > 0) {
-            printTimingRow("-", "Setup / compaction / metadata", postProcessingMs, totalTime);
+            printTimingRow("-", "Setup / compaction / metadata", postProcessingMs, totalTime, nameWidth);
         }
-        System.out.println("└────┴──────────────────────────────────────┴──────────────┴────────┘");
+        System.out.println("└────┴" + nameBorder + "┴──────────────┴────────┘");
 
         long totalObjects = getNodesFound() + getNodesCached() + getWaysProcessed() + 
                             getBoundariesProcessed() + getBuildingsProcessed() + getPoisProcessed();
@@ -799,9 +852,9 @@ class ImportStatistics {
                           formatCompactNumber(rate));
     }
 
-    private void printTimingRow(String step, String name, long durationMs, long totalTimeMs) {
+    private void printTimingRow(String step, String name, long durationMs, long totalTimeMs, int nameWidth) {
         double share = totalTimeMs > 0 ? durationMs * 100.0 / totalTimeMs : 0.0;
-        System.out.printf("│ %-2s │ %-36s │ %12s │ %5.1f%% │%n",
+        System.out.printf("│ %-2s │ %-" + nameWidth + "s │ %12s │ %5.1f%% │%n",
                           step,
                           name,
                           formatTime(durationMs),
@@ -815,8 +868,8 @@ class ImportStatistics {
 
     private String formatCompactNumber(long n) {
         if (n < 1000) return String.valueOf(n);
-        if (n < 1_000_000) return String.format("%.2fk", n / 1000.0);
-        return String.format("%.3fM", n / 1_000_000.0);
+        if (n < 1_000_000) return String.format(Locale.ROOT, "%.2fk", n / 1000.0);
+        return String.format(Locale.ROOT, "%.3fM", n / 1_000_000.0);
     }
 
     private String formatQueueStatus() {
@@ -831,8 +884,8 @@ class ImportStatistics {
 
     private String formatCompactRate(long n) {
         if (n < 1000) return String.valueOf(n);
-        if (n < 1_000_000) return String.format("%.1fk", n / 1000.0);
-        return String.format("%.1fM", n / 1_000_000.0);
+        if (n < 1_000_000) return String.format(Locale.ROOT, "%.1fk", n / 1000.0);
+        return String.format(Locale.ROOT, "%.1fM", n / 1_000_000.0);
     }
 
     private String formatSize(long bytes) {

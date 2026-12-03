@@ -30,6 +30,21 @@ table Geometry {
   format:ubyte;    // 0 = WKB, 1 = compact polygon v1
 }
 
+// A historical state of a POI. Only significant states are stored.
+table PoiVersion {
+  valid_from:long;       // epoch seconds UTC (inclusive)
+  valid_to:long;         // epoch seconds UTC (exclusive), 0 = open ended
+  version:int;           // OSM version number
+  lat:float;
+  lon:float;
+  type:string;
+  subtype:string;
+  names:[Name];
+  address:Address;
+  hierarchy:[HierarchyItem];
+  boundary:Geometry;
+}
+
 // The Main POI Table
 table POI {
   id:long;
@@ -41,6 +56,13 @@ table POI {
   address:Address;       // Address details
   hierarchy:[HierarchyItem];  // Baked hierarchy
   boundary:Geometry;     // POI's own shape (optional, for large POIs)
+
+  // Historical extension (appended fields keep old readers compatible)
+  osm_type:ubyte;        // 0 = unknown, 1 = node, 2 = way
+  valid_from:long;       // validity of the top-level state
+  valid_to:long;         // 0 = still active
+  version:int;
+  history:[PoiVersion];  // previous significant states, oldest first
 }
 
 // Root table for POI lists in shards

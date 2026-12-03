@@ -2,8 +2,20 @@
 
 package com.dedicatedcode.paikka.flatbuffers;
 
-import com.google.flatbuffers.*;
-
+import com.google.flatbuffers.BaseVector;
+import com.google.flatbuffers.BooleanVector;
+import com.google.flatbuffers.ByteVector;
+import com.google.flatbuffers.Constants;
+import com.google.flatbuffers.DoubleVector;
+import com.google.flatbuffers.FlatBufferBuilder;
+import com.google.flatbuffers.FloatVector;
+import com.google.flatbuffers.IntVector;
+import com.google.flatbuffers.LongVector;
+import com.google.flatbuffers.ShortVector;
+import com.google.flatbuffers.StringVector;
+import com.google.flatbuffers.Struct;
+import com.google.flatbuffers.Table;
+import com.google.flatbuffers.UnionVector;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -30,10 +42,6 @@ public final class Geometry extends Table {
     Geometry.addData(builder, dataOffset);
     Geometry.addFormat(builder, format);
     return Geometry.endGeometry(builder);
-  }
-
-  public static int createGeometry(FlatBufferBuilder builder, int dataOffset) {
-    return createGeometry(builder, dataOffset, 0);
   }
 
   public static void startGeometry(FlatBufferBuilder builder) { builder.startTable(2); }

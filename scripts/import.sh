@@ -19,6 +19,7 @@ usage() {
     echo "  --memory SIZE         JVM maximum heap size (default: 16g)"
     echo "  --initial-memory SIZE JVM initial heap size (default: 2g)"
     echo "  --threads NUM         Maximum number of import threads (default: half of CPU cores)"
+    echo "  --history             Store inline historical timelines (requires a history .osh.pbf)"
     echo "  -h, --help            Show this help message"
     echo ""
     echo "Examples:"
@@ -41,6 +42,7 @@ TMP_DIR="${TMP_DIR:-}"
 IMPORT_MEMORY="${IMPORT_MEMORY:-16g}"
 IMPORT_INITIAL_MEMORY="${IMPORT_INITIAL_MEMORY:-2g}"
 IMPORT_THREADS="${IMPORT_THREADS:-}"
+HISTORY_ENABLED="${HISTORY_ENABLED:-false}"
 PBF_FILES=()
 
 # Parse arguments
@@ -69,6 +71,10 @@ while [[ $# -gt 0 ]]; do
         --threads)
             IMPORT_THREADS="$2"
             shift 2
+            ;;
+        --history)
+            HISTORY_ENABLED="true"
+            shift
             ;;
         -h|--help)
             usage
@@ -129,6 +135,7 @@ echo "JAR file:    $JAR_FILE"
 if [ -n "$IMPORT_THREADS" ]; then
     echo "Threads:     $IMPORT_THREADS"
 fi
+echo "History:     $HISTORY_ENABLED"
 echo ""
 
 # Check available system memory
@@ -167,9 +174,15 @@ if [ -n "$TMP_DIR" ]; then
     TMP_ARGS=(--tmp-dir "$TMP_DIR")
 fi
 
+HISTORY_ARGS=()
+if [ "$HISTORY_ENABLED" = "true" ]; then
+    HISTORY_ARGS=(--history)
+fi
+
 java $JVM_ARGS \
   -jar "$JAR_FILE" \
   --import \
+  "${HISTORY_ARGS[@]}" \
   --data-dir "$DATA_DIR" \
   "${TMP_ARGS[@]}" \
   "${PBF_FILES[@]}"
@@ -218,7 +231,7 @@ if [ $EXIT_CODE -eq 0 ]; then
     
     echo ""
     echo "✓ You can now start PAIKKA in server mode:"
-    echo "  java -Xmx8g -jar $JAR_FILE --data-dir=$DATA_DIR"
+    echo "  java -Xmx8g -jar \"$JAR_FILE\" --paikka.data-dir=\"$DATA_DIR\""
     echo ""
     echo "💡 To save more disk space, you can also delete:"
     echo "  - The PBF file: $PBF_FILE"

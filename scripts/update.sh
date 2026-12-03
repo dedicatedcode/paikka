@@ -29,6 +29,7 @@ IMPORT_DATA_DIR="${IMPORT_DATA_DIR:-$LOCAL_WORK_DIR/$IMPORT_DIR}"
 IMPORT_MEMORY="${IMPORT_MEMORY:-16G}"
 IMPORT_INITIAL_MEMORY="${IMPORT_INITIAL_MEMORY:-2g}"
 IMPORT_THREADS="${IMPORT_THREADS:-10}"
+HISTORY_ENABLED="${HISTORY_ENABLED:-false}"
 
 # --- Remote Machine Settings ---
 REMOTE_BASE_DIR="/opt/paikka/data"
@@ -504,7 +505,7 @@ local_filter_pbf() {
 ###
 local_create_import_bundle() {
     log "LOCAL: Creating import bundle with $IMPORT_MEMORY memory and $IMPORT_THREADS threads"
-        sudo docker run --rm -v "$DOWNLOAD_DIR":/download -v "$IMPORT_DATA_DIR":/import "$DOCKER_IMAGE" import \
+        sudo docker run --rm -e HISTORY_ENABLED="$HISTORY_ENABLED" -v "$DOWNLOAD_DIR":/download -v "$IMPORT_DATA_DIR":/import "$DOCKER_IMAGE" import \
           --memory "$IMPORT_MEMORY" \
           --initial-memory "$IMPORT_INITIAL_MEMORY" \
           --threads "$IMPORT_THREADS" \

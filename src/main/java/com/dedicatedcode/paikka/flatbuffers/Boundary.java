@@ -2,10 +2,22 @@
 
 package com.dedicatedcode.paikka.flatbuffers;
 
-import java.nio.*;
-import java.lang.*;
-import java.util.*;
-import com.google.flatbuffers.*;
+import com.google.flatbuffers.BaseVector;
+import com.google.flatbuffers.BooleanVector;
+import com.google.flatbuffers.ByteVector;
+import com.google.flatbuffers.Constants;
+import com.google.flatbuffers.DoubleVector;
+import com.google.flatbuffers.FlatBufferBuilder;
+import com.google.flatbuffers.FloatVector;
+import com.google.flatbuffers.IntVector;
+import com.google.flatbuffers.LongVector;
+import com.google.flatbuffers.ShortVector;
+import com.google.flatbuffers.StringVector;
+import com.google.flatbuffers.Struct;
+import com.google.flatbuffers.Table;
+import com.google.flatbuffers.UnionVector;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 @SuppressWarnings("unused")
 public final class Boundary extends Table {
@@ -33,6 +45,14 @@ public final class Boundary extends Table {
   public double mirMaxY() { int o = __offset(26); return o != 0 ? bb.getDouble(o + bb_pos) : 0.0; }
   public com.dedicatedcode.paikka.flatbuffers.Geometry geometry() { return geometry(new com.dedicatedcode.paikka.flatbuffers.Geometry()); }
   public com.dedicatedcode.paikka.flatbuffers.Geometry geometry(com.dedicatedcode.paikka.flatbuffers.Geometry obj) { int o = __offset(28); return o != 0 ? obj.__assign(__indirect(o + bb_pos), bb) : null; }
+  public long validFrom() { int o = __offset(30); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public long validTo() { int o = __offset(32); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public int version() { int o = __offset(34); return o != 0 ? bb.getInt(o + bb_pos) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.BoundaryVersion history(int j) { return history(new com.dedicatedcode.paikka.flatbuffers.BoundaryVersion(), j); }
+  public com.dedicatedcode.paikka.flatbuffers.BoundaryVersion history(com.dedicatedcode.paikka.flatbuffers.BoundaryVersion obj, int j) { int o = __offset(36); return o != 0 ? obj.__assign(__indirect(__vector(o) + j * 4), bb) : null; }
+  public int historyLength() { int o = __offset(36); return o != 0 ? __vector_len(o) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.BoundaryVersion.Vector historyVector() { return historyVector(new com.dedicatedcode.paikka.flatbuffers.BoundaryVersion.Vector()); }
+  public com.dedicatedcode.paikka.flatbuffers.BoundaryVersion.Vector historyVector(com.dedicatedcode.paikka.flatbuffers.BoundaryVersion.Vector obj) { int o = __offset(36); return o != 0 ? obj.__assign(__vector(o), 4, bb) : null; }
 
   public static int createBoundary(FlatBufferBuilder builder,
       long osmId,
@@ -47,8 +67,14 @@ public final class Boundary extends Table {
       double mirMinY,
       double mirMaxX,
       double mirMaxY,
-      int geometryOffset) {
-    builder.startTable(13);
+      int geometryOffset,
+      long validFrom,
+      long validTo,
+      int version,
+      int historyOffset) {
+    builder.startTable(17);
+    Boundary.addValidTo(builder, validTo);
+    Boundary.addValidFrom(builder, validFrom);
     Boundary.addMirMaxY(builder, mirMaxY);
     Boundary.addMirMaxX(builder, mirMaxX);
     Boundary.addMirMinY(builder, mirMinY);
@@ -58,6 +84,8 @@ public final class Boundary extends Table {
     Boundary.addMinY(builder, minY);
     Boundary.addMinX(builder, minX);
     Boundary.addOsmId(builder, osmId);
+    Boundary.addHistory(builder, historyOffset);
+    Boundary.addVersion(builder, version);
     Boundary.addGeometry(builder, geometryOffset);
     Boundary.addCode(builder, codeOffset);
     Boundary.addName(builder, nameOffset);
@@ -65,7 +93,7 @@ public final class Boundary extends Table {
     return Boundary.endBoundary(builder);
   }
 
-  public static void startBoundary(FlatBufferBuilder builder) { builder.startTable(13); }
+  public static void startBoundary(FlatBufferBuilder builder) { builder.startTable(17); }
   public static void addOsmId(FlatBufferBuilder builder, long osmId) { builder.addLong(0, osmId, 0L); }
   public static void addLevel(FlatBufferBuilder builder, int level) { builder.addInt(1, level, 0); }
   public static void addName(FlatBufferBuilder builder, int nameOffset) { builder.addOffset(2, nameOffset, 0); }
@@ -79,6 +107,12 @@ public final class Boundary extends Table {
   public static void addMirMaxX(FlatBufferBuilder builder, double mirMaxX) { builder.addDouble(10, mirMaxX, 0.0); }
   public static void addMirMaxY(FlatBufferBuilder builder, double mirMaxY) { builder.addDouble(11, mirMaxY, 0.0); }
   public static void addGeometry(FlatBufferBuilder builder, int geometryOffset) { builder.addOffset(12, geometryOffset, 0); }
+  public static void addValidFrom(FlatBufferBuilder builder, long validFrom) { builder.addLong(13, validFrom, 0L); }
+  public static void addValidTo(FlatBufferBuilder builder, long validTo) { builder.addLong(14, validTo, 0L); }
+  public static void addVersion(FlatBufferBuilder builder, int version) { builder.addInt(15, version, 0); }
+  public static void addHistory(FlatBufferBuilder builder, int historyOffset) { builder.addOffset(16, historyOffset, 0); }
+  public static int createHistoryVector(FlatBufferBuilder builder, int[] data) { builder.startVector(4, data.length, 4); for (int i = data.length - 1; i >= 0; i--) builder.addOffset(data[i]); return builder.endVector(); }
+  public static void startHistoryVector(FlatBufferBuilder builder, int numElems) { builder.startVector(4, numElems, 4); }
   public static int endBoundary(FlatBufferBuilder builder) {
     int o = builder.endTable();
     return o;

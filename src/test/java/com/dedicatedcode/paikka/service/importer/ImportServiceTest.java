@@ -226,6 +226,16 @@ class ImportServiceTest {
     }
 
     @Test
+    void modernImportHasNoHistoricalFields() throws Exception {
+        POI poi = findPoiById(tempDataDir, 432751852);
+        assertNotNull(poi);
+        assertEquals(0, poi.historyLength());
+        assertEquals(0, poi.validFrom());
+        assertEquals(0, poi.validTo());
+        assertEquals(2, poi.osmType());
+    }
+
+    @Test
     void testAllPoisHaveAdminLevel2Hierarchy() throws Exception {
         Path shardsDbPath = tempDataDir.resolve("poi_shards");
 

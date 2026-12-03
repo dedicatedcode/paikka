@@ -76,8 +76,9 @@ coordinates into human-readable context.
 
 ### Public API
 - `GET /api/v1/health` - Health check endpoint
-- `GET /api/v1/reverse?lat={lat}&lon={lon}[&lang={lang}]` - Reverse geocoding
+- `GET /api/v1/reverse?lat={lat}&lon={lon}[&lang={lang}][&limit={limit}][&date={date}][&history=none|summary|full|merged]` - Reverse geocoding, optionally as a point-in-time snapshot
 - `GET /api/v1/geometry/{osmId}` - Retrieve geometry for OSM objects
+- `GET /api/v1/geometry/{dataVersion}/{osmId}[?date={date}]` - Retrieve current or historical boundary geometry
 
 ### Web Interface
 - `GET /` - About page with project information
@@ -175,6 +176,100 @@ PAIKKA includes helper scripts to simplify data preparation:
    ./scripts/import.sh filtered.osm.pbf
    ```
 
+### Historical Data (optional)
+
+PAIKKA can store inline historical timelines for POIs, buildings and
+administrative boundaries. Modern lookups remain the default and are not
+slowed down unless history is requested.
+
+#### 1. Obtain a history extract
+
+Use the full history planet file, or cut a region with `osmium extract -H`:
+
+```bash
+# Example: Berlin from a local full-history planet file
+osmium extract -H -b 13.0,52.3,13.8,52.7 \
+  history-latest.osm.pbf -o berlin-history.osh.pbf --overwrite
+```
+
+#### 2. Filter history and preserve geometry/deletions
+
+```bash
+./scripts/filter_history.sh history-latest.osm.pbf planet-history-filtered.osh.pbf
+```
+
+The script intentionally uses two osmium passes:
+
+1. `osmium tags-filter -R` selects relevant POIs, buildings, addresses and
+   boundaries. `-R` is required for correct history filtering.
+2. `osmium getid -H -r -t` recovers **all versions** of the selected IDs and
+   all referenced nodes/ways, including `visible="false"` deletion versions.
+
+Do not use `filter_osm.sh` for history files; its one-pass mode does not
+preserve referenced history.
+
+#### 3. Import with history enabled
+
+```bash
+./scripts/import.sh --history planet-history-filtered.osh.pbf
+```
+
+or directly:
+
+```bash
+java -jar paikka-app.jar --import --history \
+  --pbf-file planet-history-filtered.osh.pbf --data-dir ./data
+```
+
+Historical imports are expected to use roughly 1.3–1.5× the modern bundle
+size and 1.4–1.7× the modern import time. Use a fast scratch disk.
+
+#### 4. Query point-in-time snapshots
+
+```bash
+# State valid at the start of 2011-06-01 (UTC)
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&date=2011-06-01'
+
+# Full raw historical timeline in the response
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&history=full'
+
+# Presentation-merged timeline: short-lived edits are folded forward
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&history=merged'
+
+# Historical boundary geometry
+curl 'http://localhost:8080/api/v1/geometry/latest/12345?date=2011-06-01'
+```
+
+`date` accepts `YYYY-MM-DD` (interpreted as 00:00:00 UTC) or an ISO-8601
+instant. `history` accepts `none` (default), `summary` (validity and names),
+`full` (raw timeline entries with names/address/validity) or `merged`
+(raw timeline coalesced for presentation). `merged` folds states shorter than
+`paikka.query.history-merge-threshold-seconds` into the following state; the
+stored timeline and `date` snapshots remain exact. The geometry endpoint also
+accepts `history=full` and returns `current` plus the stored `history` array.
+The server-wide switch `paikka.query.history-enabled=false` disables date and
+history queries.
+
+If the dataset was imported without `--history`, `date` requests return
+`400`; modern requests continue to work unchanged.
+
+#### Historical limitations
+
+- Only significant stored-state changes create timeline entries. Tag edits
+  that do not change the stored name/type/address/geometry are merged.
+- POIs/buildings that moved across S2 shards are duplicated into each shard
+  they occupied; results are deduplicated by OSM type and ID.
+- Building containment is resolved at query time and is date-aware. Boundary
+  hierarchy is baked at the start of each POI interval.
+- Building geometry uses the node/way versions active at the relevant OSM
+  version timestamp. Node-only edits that do not change the stored geometry
+  beyond the configured tolerance are ignored.
+- Boundary geometry changes are tracked at relation and member-way versions;
+  node-only edits that do not change the simplified boundary beyond tolerance
+  are merged.
+- Historical input must be sorted by OSM type, ID and version (as produced by
+  osmium and planet history files).
+
 ### Running with Docker
 
 Alternatively, you can use Docker to prepare and import data. The container includes the required scripts and osmium-tool.
@@ -190,6 +285,21 @@ Run the `prepare` script to filter the OSM data. Mount a local directory contain
 
 ```bash
 docker run -v /path/to/your/data:/data dedicatedcode/paikka prepare input.osm.pbf filtered.osm.pbf
+```
+
+For historical inputs, use `prepare-history` instead. It performs the two-step
+history filter described above:
+
+```bash
+docker run -v /path/to/your/data:/data dedicatedcode/paikka prepare-history \
+  history-latest.osm.pbf history-filtered.osh.pbf
+```
+
+Then import with `--history`:
+
+```bash
+docker run -ti -v /path/to/your/data:/data --memory 16g \
+  dedicatedcode/paikka:latest import history-filtered.osh.pbf --history --threads 10
 ```
 
 - Replace `/path/to/your/data` with the absolute path to your local directory
@@ -242,6 +352,14 @@ When running with Docker, you can configure the service using environment variab
 | `DATA_DIR` | Directory where processed data is stored | `/data` |
 | `MAX_IMPORT_THREADS` | Maximum number of threads for data import | `10` |
 | `IMPORT_CHUNK_SIZE` | Number of elements processed per import chunk | `100000` |
+| `HISTORY_ENABLED` | Import inline historical timelines | `false` |
+| `HISTORY_MAX_ENTRIES` | Maximum significant states per entity (0 = unlimited) | `0` |
+| `HISTORY_GEOMETRY_TOLERANCE` | Geometry change tolerance in degrees | `0.000001` |
+| `HISTORY_NODE_MOVE_THRESHOLD_METERS` | Minimum point-POI movement for a new state | `10.0` |
+| `QUERY_HISTORY_ENABLED` | Allow `date`/`history` queries | `true` |
+| `QUERY_HISTORY_DEFAULT_MODE` | Default history mode (`none`, `summary`, `full`) | `none` |
+| `QUERY_HISTORY_MAX_ENTRIES` | Maximum history entries returned per result | `50` |
+| `QUERY_HISTORY_MERGE_THRESHOLD_SECONDS` | States shorter than this are folded in `history=merged` | `60` |
 | `MAX_RESULTS` | Maximum number of results returned by API | `500` |
 | `DEFAULT_RESULTS` | Default number of results when not specified | `10` |
 | `BASE_URL` | Base URL for the service (used in responses) | `http://localhost:8080` |
@@ -300,7 +418,7 @@ mvn spring-boot:run
 ### Production Mode
 
 ```bash
-java -Xmx8g -jar target/paikka-*.jar --data-dir=/path/to/data
+java -Xmx8g -jar target/paikka-*.jar --paikka.data-dir=/path/to/data
 ```
 
 ## Running with Docker Compose
@@ -413,11 +531,18 @@ paikka.data-dir=${DATA_DIR:/data}
 # Import configuration
 paikka.import.threads=${MAX_IMPORT_THREADS:10}
 paikka.import.chunk-size=${IMPORT_CHUNK_SIZE:100000}
+paikka.import.history-enabled=${HISTORY_ENABLED:false}
+paikka.import.history-max-entries=${HISTORY_MAX_ENTRIES:0}
+paikka.import.history-geometry-tolerance=${HISTORY_GEOMETRY_TOLERANCE:0.000001}
+paikka.import.history-node-move-threshold-meters=${HISTORY_NODE_MOVE_THRESHOLD_METERS:10.0}
 
 # Query configuration
 paikka.query.max-results=${MAX_RESULTS:500}
 paikka.query.default-results=${DEFAULT_RESULTS:10}
 paikka.query.base-url=${BASE_URL:http://localhost:8080}
+paikka.query.history-enabled=${QUERY_HISTORY_ENABLED:true}
+paikka.query.history-default-mode=${QUERY_HISTORY_DEFAULT_MODE:none}
+paikka.query.history-max-entries=${QUERY_HISTORY_MAX_ENTRIES:50}
 
 # Read-side RocksDB caches (native memory)
 paikka.rocksdb.poi-block-cache-size-mb=${POI_BLOCK_CACHE_MB:768}
@@ -450,6 +575,14 @@ logging.level.root=${ROOT_LOG_LEVEL:WARN}
 | `paikka.data-dir` | Directory where processed data is stored | `/data` |
 | `paikka.import.threads` | Number of threads for data import | `10` |
 | `paikka.import.chunk-size` | Number of elements to process per chunk | `100000` |
+| `paikka.import.history-enabled` | Store inline historical timelines | `false` |
+| `paikka.import.history-max-entries` | Maximum significant states per entity (0 = unlimited) | `0` |
+| `paikka.import.history-geometry-tolerance` | Geometry change tolerance in degrees | `0.000001` |
+| `paikka.import.history-node-move-threshold-meters` | Minimum point-POI movement for a new state | `10.0` |
+| `paikka.query.history-enabled` | Allow `date`/`history` queries | `true` |
+| `paikka.query.history-default-mode` | Default history mode (`none`, `summary`, `full`) | `none` |
+| `paikka.query.history-max-entries` | Maximum history entries returned per result | `50` |
+| `paikka.query.history-merge-threshold-seconds` | States shorter than this are folded in `history=merged` | `60` |
 | `paikka.query.max-results` | Maximum number of results returned by API | `500` |
 | `paikka.query.default-results` | Default number of results when not specified | `10` |
 | `paikka.query.base-url` | Base URL for the service (used in responses) | `http://localhost:8080` |
@@ -477,8 +610,20 @@ curl 'http://localhost:8080/api/v1/reverse?lat=60.1699&lon=24.9384'
 # Reverse geocoding with language preference
 curl 'http://localhost:8080/api/v1/reverse?lat=60.1699&lon=24.9384&lang=fi'
 
+# Point-in-time snapshot (history-enabled datasets only)
+curl 'http://localhost:8080/api/v1/reverse?lat=52.5200&lon=13.4050&date=2011-06-01&history=summary'
+
+# Full raw historical timeline for a result
+curl 'http://localhost:8080/api/v1/reverse?lat=52.5200&lon=13.4050&history=full'
+
+# Presentation-merged timeline for a result
+curl 'http://localhost:8080/api/v1/reverse?lat=52.5200&lon=13.4050&history=merged'
+
 # Get geometry for OSM object
 curl 'http://localhost:8080/api/v1/geometry/12345'
+
+# Get historical boundary geometry
+curl 'http://localhost:8080/api/v1/geometry/latest/12345?date=2011-06-01'
 ```
 
 ### Benchmarking

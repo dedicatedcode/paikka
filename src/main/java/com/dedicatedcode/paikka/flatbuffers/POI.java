@@ -2,10 +2,22 @@
 
 package com.dedicatedcode.paikka.flatbuffers;
 
-import java.nio.*;
-import java.lang.*;
-import java.util.*;
-import com.google.flatbuffers.*;
+import com.google.flatbuffers.BaseVector;
+import com.google.flatbuffers.BooleanVector;
+import com.google.flatbuffers.ByteVector;
+import com.google.flatbuffers.Constants;
+import com.google.flatbuffers.DoubleVector;
+import com.google.flatbuffers.FlatBufferBuilder;
+import com.google.flatbuffers.FloatVector;
+import com.google.flatbuffers.IntVector;
+import com.google.flatbuffers.LongVector;
+import com.google.flatbuffers.ShortVector;
+import com.google.flatbuffers.StringVector;
+import com.google.flatbuffers.Struct;
+import com.google.flatbuffers.Table;
+import com.google.flatbuffers.UnionVector;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 @SuppressWarnings("unused")
 public final class POI extends Table {
@@ -38,6 +50,15 @@ public final class POI extends Table {
   public com.dedicatedcode.paikka.flatbuffers.HierarchyItem.Vector hierarchyVector(com.dedicatedcode.paikka.flatbuffers.HierarchyItem.Vector obj) { int o = __offset(18); return o != 0 ? obj.__assign(__vector(o), 4, bb) : null; }
   public com.dedicatedcode.paikka.flatbuffers.Geometry boundary() { return boundary(new com.dedicatedcode.paikka.flatbuffers.Geometry()); }
   public com.dedicatedcode.paikka.flatbuffers.Geometry boundary(com.dedicatedcode.paikka.flatbuffers.Geometry obj) { int o = __offset(20); return o != 0 ? obj.__assign(__indirect(o + bb_pos), bb) : null; }
+  public int osmType() { int o = __offset(22); return o != 0 ? bb.get(o + bb_pos) & 0xFF : 0; }
+  public long validFrom() { int o = __offset(24); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public long validTo() { int o = __offset(26); return o != 0 ? bb.getLong(o + bb_pos) : 0L; }
+  public int version() { int o = __offset(28); return o != 0 ? bb.getInt(o + bb_pos) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.PoiVersion history(int j) { return history(new com.dedicatedcode.paikka.flatbuffers.PoiVersion(), j); }
+  public com.dedicatedcode.paikka.flatbuffers.PoiVersion history(com.dedicatedcode.paikka.flatbuffers.PoiVersion obj, int j) { int o = __offset(30); return o != 0 ? obj.__assign(__indirect(__vector(o) + j * 4), bb) : null; }
+  public int historyLength() { int o = __offset(30); return o != 0 ? __vector_len(o) : 0; }
+  public com.dedicatedcode.paikka.flatbuffers.PoiVersion.Vector historyVector() { return historyVector(new com.dedicatedcode.paikka.flatbuffers.PoiVersion.Vector()); }
+  public com.dedicatedcode.paikka.flatbuffers.PoiVersion.Vector historyVector(com.dedicatedcode.paikka.flatbuffers.PoiVersion.Vector obj) { int o = __offset(30); return o != 0 ? obj.__assign(__vector(o), 4, bb) : null; }
 
   public static int createPOI(FlatBufferBuilder builder,
       long id,
@@ -48,9 +69,18 @@ public final class POI extends Table {
       int namesOffset,
       int addressOffset,
       int hierarchyOffset,
-      int boundaryOffset) {
-    builder.startTable(9);
+      int boundaryOffset,
+      int osmType,
+      long validFrom,
+      long validTo,
+      int version,
+      int historyOffset) {
+    builder.startTable(14);
+    POI.addValidTo(builder, validTo);
+    POI.addValidFrom(builder, validFrom);
     POI.addId(builder, id);
+    POI.addHistory(builder, historyOffset);
+    POI.addVersion(builder, version);
     POI.addBoundary(builder, boundaryOffset);
     POI.addHierarchy(builder, hierarchyOffset);
     POI.addAddress(builder, addressOffset);
@@ -59,10 +89,11 @@ public final class POI extends Table {
     POI.addType(builder, typeOffset);
     POI.addLon(builder, lon);
     POI.addLat(builder, lat);
+    POI.addOsmType(builder, osmType);
     return POI.endPOI(builder);
   }
 
-  public static void startPOI(FlatBufferBuilder builder) { builder.startTable(9); }
+  public static void startPOI(FlatBufferBuilder builder) { builder.startTable(14); }
   public static void addId(FlatBufferBuilder builder, long id) { builder.addLong(0, id, 0L); }
   public static void addLat(FlatBufferBuilder builder, float lat) { builder.addFloat(1, lat, 0.0f); }
   public static void addLon(FlatBufferBuilder builder, float lon) { builder.addFloat(2, lon, 0.0f); }
@@ -76,6 +107,13 @@ public final class POI extends Table {
   public static int createHierarchyVector(FlatBufferBuilder builder, int[] data) { builder.startVector(4, data.length, 4); for (int i = data.length - 1; i >= 0; i--) builder.addOffset(data[i]); return builder.endVector(); }
   public static void startHierarchyVector(FlatBufferBuilder builder, int numElems) { builder.startVector(4, numElems, 4); }
   public static void addBoundary(FlatBufferBuilder builder, int boundaryOffset) { builder.addOffset(8, boundaryOffset, 0); }
+  public static void addOsmType(FlatBufferBuilder builder, int osmType) { builder.addByte(9, (byte) osmType, (byte) 0); }
+  public static void addValidFrom(FlatBufferBuilder builder, long validFrom) { builder.addLong(10, validFrom, 0L); }
+  public static void addValidTo(FlatBufferBuilder builder, long validTo) { builder.addLong(11, validTo, 0L); }
+  public static void addVersion(FlatBufferBuilder builder, int version) { builder.addInt(12, version, 0); }
+  public static void addHistory(FlatBufferBuilder builder, int historyOffset) { builder.addOffset(13, historyOffset, 0); }
+  public static int createHistoryVector(FlatBufferBuilder builder, int[] data) { builder.startVector(4, data.length, 4); for (int i = data.length - 1; i >= 0; i--) builder.addOffset(data[i]); return builder.endVector(); }
+  public static void startHistoryVector(FlatBufferBuilder builder, int numElems) { builder.startVector(4, numElems, 4); }
   public static int endPOI(FlatBufferBuilder builder) {
     int o = builder.endTable();
     return o;

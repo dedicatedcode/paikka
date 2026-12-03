@@ -20,6 +20,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Name;
 import org.springframework.context.annotation.Configuration;
 
+import com.dedicatedcode.paikka.service.history.HistoryMode;
+
 @Configuration
 @ConfigurationProperties(prefix = "paikka")
 public class PaikkaConfiguration {
@@ -28,11 +30,11 @@ public class PaikkaConfiguration {
 
     private String statsDbPath = "./data/stats.db";
     @Name("import")
-    private ImportConfiguration importConfiguration;
+    private ImportConfiguration importConfiguration = new ImportConfiguration();
     @Name("query")
-    private QueryConfiguration queryConfiguration;
+    private QueryConfiguration queryConfiguration = new QueryConfiguration();
     @Name("simplification")
-    private SimplificationConfiguration simplificationConfiguration;
+    private SimplificationConfiguration simplificationConfiguration = new SimplificationConfiguration();
     @Name("rocksdb")
     private RocksDbConfiguration rocksDbConfiguration = new RocksDbConfiguration();
 
@@ -89,6 +91,26 @@ public class PaikkaConfiguration {
         private int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
         private int chunkSize = 500_000;
 
+        /**
+         * Store inline historical timelines for POIs, buildings and boundaries.
+         */
+        private boolean historyEnabled = false;
+
+        /**
+         * Maximum significant states stored per entity. 0 means unlimited.
+         */
+        private int historyMaxEntries = 0;
+
+        /**
+         * Geometry changes above this tolerance (degrees) are significant.
+         */
+        private double historyGeometryTolerance = 0.000001;
+
+        /**
+         * A point POI must move at least this many meters to create a new state.
+         */
+        private double historyNodeMoveThresholdMeters = 10.0;
+
         public int getThreads() {
             return threads;
         }
@@ -103,6 +125,38 @@ public class PaikkaConfiguration {
 
         public void setChunkSize(int chunkSize) {
             this.chunkSize = chunkSize;
+        }
+
+        public boolean isHistoryEnabled() {
+            return historyEnabled;
+        }
+
+        public void setHistoryEnabled(boolean historyEnabled) {
+            this.historyEnabled = historyEnabled;
+        }
+
+        public int getHistoryMaxEntries() {
+            return historyMaxEntries;
+        }
+
+        public void setHistoryMaxEntries(int historyMaxEntries) {
+            this.historyMaxEntries = Math.max(0, historyMaxEntries);
+        }
+
+        public double getHistoryGeometryTolerance() {
+            return historyGeometryTolerance;
+        }
+
+        public void setHistoryGeometryTolerance(double historyGeometryTolerance) {
+            this.historyGeometryTolerance = Math.max(0, historyGeometryTolerance);
+        }
+
+        public double getHistoryNodeMoveThresholdMeters() {
+            return historyNodeMoveThresholdMeters;
+        }
+
+        public void setHistoryNodeMoveThresholdMeters(double historyNodeMoveThresholdMeters) {
+            this.historyNodeMoveThresholdMeters = Math.max(0, historyNodeMoveThresholdMeters);
         }
 
     }
@@ -217,6 +271,27 @@ public class PaikkaConfiguration {
          */
         private long slowQueryThresholdMs = 200;
 
+        /**
+         * Server-wide switch for date snapshot and history mode queries.
+         */
+        private boolean historyEnabled = true;
+
+        /**
+         * Default history mode when the client does not send the history parameter.
+         */
+        private HistoryMode historyDefaultMode = HistoryMode.NONE;
+
+        /**
+         * Maximum history entries serialized into one result.
+         */
+        private int historyMaxEntries = 50;
+
+        /**
+         * Intervals shorter than this are folded into the following state when
+         * history=merged is requested. Stored timelines are not changed.
+         */
+        private long historyMergeThresholdSeconds = 60;
+
         public int getMaxResults() {
             return maxResults;
         }
@@ -263,6 +338,38 @@ public class PaikkaConfiguration {
 
         public void setSlowQueryThresholdMs(long slowQueryThresholdMs) {
             this.slowQueryThresholdMs = Math.max(0, slowQueryThresholdMs);
+        }
+
+        public boolean isHistoryEnabled() {
+            return historyEnabled;
+        }
+
+        public void setHistoryEnabled(boolean historyEnabled) {
+            this.historyEnabled = historyEnabled;
+        }
+
+        public HistoryMode getHistoryDefaultMode() {
+            return historyDefaultMode;
+        }
+
+        public void setHistoryDefaultMode(HistoryMode historyDefaultMode) {
+            this.historyDefaultMode = historyDefaultMode == null ? HistoryMode.NONE : historyDefaultMode;
+        }
+
+        public int getHistoryMaxEntries() {
+            return historyMaxEntries;
+        }
+
+        public void setHistoryMaxEntries(int historyMaxEntries) {
+            this.historyMaxEntries = Math.max(1, historyMaxEntries);
+        }
+
+        public long getHistoryMergeThresholdSeconds() {
+            return historyMergeThresholdSeconds;
+        }
+
+        public void setHistoryMergeThresholdSeconds(long historyMergeThresholdSeconds) {
+            this.historyMergeThresholdSeconds = Math.max(0, historyMergeThresholdSeconds);
         }
     }
 }

@@ -19,6 +19,7 @@ package com.dedicatedcode.paikka.service;
 import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.flatbuffers.Building;
 import com.dedicatedcode.paikka.flatbuffers.BuildingList;
+import com.dedicatedcode.paikka.flatbuffers.BuildingVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
 import jakarta.annotation.PreDestroy;
@@ -179,7 +180,13 @@ public class BuildingService {
      */
     public BuildingInfo getBuildingInfo(double lat, double lon) {
         try (BuildingLookupContext context = newLookupContext()) {
-            return getBuildingInfo(lat, lon, context);
+            return getBuildingInfo(lat, lon, null, context);
+        }
+    }
+
+    public BuildingInfo getBuildingInfo(double lat, double lon, Long epochSeconds) {
+        try (BuildingLookupContext context = newLookupContext()) {
+            return getBuildingInfo(lat, lon, epochSeconds, context);
         }
     }
 
@@ -187,6 +194,10 @@ public class BuildingService {
      * Get building information using a shared request-scoped lookup context.
      */
     public BuildingInfo getBuildingInfo(double lat, double lon, BuildingLookupContext context) {
+        return getBuildingInfo(lat, lon, null, context);
+    }
+
+    public BuildingInfo getBuildingInfo(double lat, double lon, Long epochSeconds, BuildingLookupContext context) {
         if (buildingsDb == null) {
             logger.debug("Buildings database not initialized");
             return null;
@@ -204,9 +215,9 @@ public class BuildingService {
                 if (shard == null) {
                     continue;
                 }
-                Building building = shard.findContaining(point);
+                Building building = shard.findContaining(point, epochSeconds);
                 if (building != null) {
-                    return decodeBuildingInfo(building);
+                    return decodeBuildingInfo(building, epochSeconds);
                 }
             }
 
@@ -228,7 +239,13 @@ public class BuildingService {
      */
     public BuildingInfo getBuildingById(long osmId, long shardId) {
         try (BuildingLookupContext context = newLookupContext()) {
-            return getBuildingById(osmId, shardId, context);
+            return getBuildingById(osmId, shardId, null, context);
+        }
+    }
+
+    public BuildingInfo getBuildingById(long osmId, long shardId, Long epochSeconds) {
+        try (BuildingLookupContext context = newLookupContext()) {
+            return getBuildingById(osmId, shardId, epochSeconds, context);
         }
     }
 
@@ -236,6 +253,10 @@ public class BuildingService {
      * Get a building by its OSM ID, reusing a request-scoped lookup context.
      */
     public BuildingInfo getBuildingById(long osmId, long shardId, BuildingLookupContext context) {
+        return getBuildingById(osmId, shardId, null, context);
+    }
+
+    public BuildingInfo getBuildingById(long osmId, long shardId, Long epochSeconds, BuildingLookupContext context) {
         if (buildingsDb == null) {
             logger.debug("Buildings database not initialized");
             return null;
@@ -246,8 +267,8 @@ public class BuildingService {
             if (shard == null) {
                 return null;
             }
-            Building building = shard.findById(osmId);
-            return building == null ? null : decodeBuildingInfo(building);
+            Building building = shard.findById(osmId, epochSeconds);
+            return building == null ? null : decodeBuildingInfo(building, epochSeconds);
         } catch (RocksDBException e) {
             logger.error("RocksDB error while querying building {} in shard {}", osmId, shardId, e);
             return null;
@@ -373,13 +394,19 @@ public class BuildingService {
         }
 
         private Building findContaining(Point point) {
+            return findContaining(point, null);
+        }
+
+        private Building findContaining(Point point, Long epochSeconds) {
             double x = point.getX();
             double y = point.getY();
             Building reusableBuilding = new Building();
             Geometry reusableGeometry = new Geometry();
+            BuildingVersion reusableVersion = new BuildingVersion();
+            long epoch = epochSeconds != null ? epochSeconds : System.currentTimeMillis() / 1000L;
 
             for (int i = 0; i < count; i++) {
-                if (!unsupported[i]) {
+                if (epochSeconds == null && !unsupported[i]) {
                     int offset = i * 4;
                     if (x < envelopes[offset]
                             || x > envelopes[offset + 2]
@@ -393,34 +420,77 @@ public class BuildingService {
                 if (building == null) {
                     continue;
                 }
-                Geometry geometry = building.geometry(reusableGeometry);
-                if (geometry == null || geometry.dataLength() == 0) {
-                    continue;
-                }
-
-                try {
-                    byte[] geometryData = copyGeometry(geometry);
-                    org.locationtech.jts.geom.Geometry jtsGeometry =
-                            GeometryCodec.decode((byte) geometry.format(), geometryData);
-                    if (jtsGeometry != null && jtsGeometry.intersects(point)) {
+                if (epochSeconds == null) {
+                    if (isActive(building.validFrom(), building.validTo(), epoch)) {
+                        if (geometryContains(building.geometry(reusableGeometry), point)) {
+                            return building;
+                        }
+                    } else {
+                        for (int j = 0; j < building.historyLength(); j++) {
+                            building.history(reusableVersion, j);
+                            if (isActive(reusableVersion.validFrom(), reusableVersion.validTo(), epoch)
+                                    && geometryContains(reusableVersion.geometry(reusableGeometry), point)) {
+                                return building;
+                            }
+                        }
+                    }
+                } else {
+                    if (isActive(building.validFrom(), building.validTo(), epoch)
+                            && geometryContains(building.geometry(reusableGeometry), point)) {
                         return building;
                     }
-                } catch (Exception e) {
-                    logger.warn("Failed to read geometry for building {}", building.id(), e);
+                    for (int j = 0; j < building.historyLength(); j++) {
+                        building.history(reusableVersion, j);
+                        if (isActive(reusableVersion.validFrom(), reusableVersion.validTo(), epoch)
+                                && geometryContains(reusableVersion.geometry(reusableGeometry), point)) {
+                            return building;
+                        }
+                    }
                 }
             }
             return null;
         }
 
         private Building findById(long osmId) {
+            return findById(osmId, null);
+        }
+
+        private Building findById(long osmId, Long epochSeconds) {
             Building reusableBuilding = new Building();
+            BuildingVersion reusableVersion = new BuildingVersion();
+            long epoch = epochSeconds != null ? epochSeconds : System.currentTimeMillis() / 1000L;
             for (int i = 0; i < count; i++) {
                 Building building = buildingList.buildings(reusableBuilding, i);
-                if (building != null && building.id() == osmId) {
+                if (building == null || building.id() != osmId) {
+                    continue;
+                }
+                if (isActive(building.validFrom(), building.validTo(), epoch)) {
                     return building;
+                }
+                for (int j = 0; j < building.historyLength(); j++) {
+                    building.history(reusableVersion, j);
+                    if (isActive(reusableVersion.validFrom(), reusableVersion.validTo(), epoch)) {
+                        return building;
+                    }
                 }
             }
             return null;
+        }
+
+        private static boolean isActive(long validFrom, long validTo, long epoch) {
+            if (validFrom == 0 && validTo == 0) return true;
+            return validFrom <= epoch && (validTo == 0 || epoch < validTo);
+        }
+
+        private static boolean geometryContains(Geometry geometry, Point point) {
+            if (geometry == null || geometry.dataLength() == 0) return false;
+            try {
+                org.locationtech.jts.geom.Geometry jtsGeometry =
+                        GeometryCodec.decode((byte) geometry.format(), copyGeometry(geometry));
+                return jtsGeometry != null && jtsGeometry.intersects(point);
+            } catch (Exception e) {
+                return false;
+            }
         }
 
         private int count() {
@@ -447,46 +517,80 @@ public class BuildingService {
     }
     
     private BuildingInfo decodeBuildingInfo(com.dedicatedcode.paikka.flatbuffers.Building building) {
+        return decodeBuildingInfo(building, null);
+    }
+
+    private BuildingInfo decodeBuildingInfo(com.dedicatedcode.paikka.flatbuffers.Building building, Long epochSeconds) {
         try {
-            BuildingInfo info = new BuildingInfo();
-            info.setOsmId(building.id());
-            info.setLevel(100);
-            info.setName(building.name());
-            info.setCode(building.code());
-            info.setType(building.name());
+            long epoch = epochSeconds != null ? epochSeconds : System.currentTimeMillis() / 1000L;
+            String name = null;
+            String code = null;
+            Geometry geometryTable = null;
+            long validFrom = 0;
+            long validTo = 0;
+            int version = 0;
 
-            // Decode geometry if present
-            if (building.geometry() != null) {
-                Geometry geometry = building.geometry();
-                if (geometry.dataLength() > 0) {
-                    byte[] wkbData = new byte[geometry.dataLength()];
-                    ByteBuffer geometryBuffer = geometry.dataAsByteBuffer();
-                    if (geometryBuffer != null) {
-                        geometryBuffer.get(wkbData);
-                    } else {
-                        for (int i = 0; i < geometry.dataLength(); i++) {
-                            wkbData[i] = (byte) geometry.data(i);
-                        }
-                    }
-
-                    try {
-                        byte format = (byte) geometry.format();
-                        org.locationtech.jts.geom.Geometry jtsGeometry = GeometryCodec.decode(format, wkbData);
-                        info.setGeometry(jtsGeometry);
-                        if (format == GeometryCodec.FORMAT_WKB) {
-                            info.setBoundaryWkb(wkbData);
-                        }
-                    } catch (Exception e) {
-                        logger.warn("Failed to decode geometry for building OSM ID {}: {}", building.id(), e.getMessage());
+            if (isActive(building.validFrom(), building.validTo(), epoch)) {
+                name = building.name();
+                code = building.code();
+                geometryTable = building.geometry();
+                validFrom = building.validFrom();
+                validTo = building.validTo();
+                version = building.version();
+            } else {
+                BuildingVersion reusable = new BuildingVersion();
+                for (int i = 0; i < building.historyLength(); i++) {
+                    building.history(reusable, i);
+                    if (isActive(reusable.validFrom(), reusable.validTo(), epoch)) {
+                        name = reusable.name();
+                        code = reusable.code();
+                        geometryTable = reusable.geometry();
+                        validFrom = reusable.validFrom();
+                        validTo = reusable.validTo();
+                        version = reusable.version();
+                        break;
                     }
                 }
             }
+            if (geometryTable == null) {
+                return null;
+            }
 
+            BuildingInfo info = new BuildingInfo();
+            info.setOsmId(building.id());
+            info.setLevel(100);
+            info.setName(name);
+            info.setCode(code);
+            info.setType(name);
+            info.setValidFrom(validFrom);
+            info.setValidTo(validTo);
+            info.setVersion(version);
+
+            byte[] wkbData = new byte[geometryTable.dataLength()];
+            ByteBuffer geometryBuffer = geometryTable.dataAsByteBuffer();
+            if (geometryBuffer != null) {
+                geometryBuffer.get(wkbData);
+            } else {
+                for (int i = 0; i < geometryTable.dataLength(); i++) {
+                    wkbData[i] = (byte) geometryTable.data(i);
+                }
+            }
+            byte format = (byte) geometryTable.format();
+            org.locationtech.jts.geom.Geometry jtsGeometry = GeometryCodec.decode(format, wkbData);
+            info.setGeometry(jtsGeometry);
+            if (format == GeometryCodec.FORMAT_WKB) {
+                info.setBoundaryWkb(wkbData);
+            }
             return info;
         } catch (Exception e) {
             logger.error("Failed to decode building info for OSM ID {}", building.id(), e);
             return null;
         }
+    }
+
+    private static boolean isActive(long validFrom, long validTo, long epoch) {
+        if (validFrom == 0 && validTo == 0) return true;
+        return validFrom <= epoch && (validTo == 0 || epoch < validTo);
     }
     
     /**
@@ -507,6 +611,9 @@ public class BuildingService {
         private String type;
         private org.locationtech.jts.geom.Geometry geometry;
         private byte[] boundaryWkb;
+        private long validFrom;
+        private long validTo;
+        private int version;
         
         public long getOsmId() {
             return osmId;
@@ -563,5 +670,12 @@ public class BuildingService {
         public void setBoundaryWkb(byte[] boundaryWkb) {
             this.boundaryWkb = boundaryWkb;
         }
+
+        public long getValidFrom() { return validFrom; }
+        public void setValidFrom(long validFrom) { this.validFrom = validFrom; }
+        public long getValidTo() { return validTo; }
+        public void setValidTo(long validTo) { this.validTo = validTo; }
+        public int getVersion() { return version; }
+        public void setVersion(int version) { this.version = version; }
     }
 }

@@ -20,6 +20,8 @@ import com.dedicatedcode.paikka.dto.GeoJsonGeometry;
 import com.dedicatedcode.paikka.exception.POINotFoundException;
 import com.dedicatedcode.paikka.service.BoundaryService;
 import com.dedicatedcode.paikka.service.MetadataService;
+import com.dedicatedcode.paikka.service.history.HistoryDateParser;
+import com.dedicatedcode.paikka.service.history.HistoryMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -28,9 +30,14 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -46,10 +53,13 @@ public class GeometryController {
     
     private final BoundaryService boundaryService;
     private final MetadataService metadataService;
+    private final com.dedicatedcode.paikka.config.PaikkaConfiguration config;
     
-    public GeometryController(BoundaryService boundaryService, MetadataService metadataService) {
+    public GeometryController(BoundaryService boundaryService, MetadataService metadataService,
+                              com.dedicatedcode.paikka.config.PaikkaConfiguration config) {
         this.boundaryService = boundaryService;
         this.metadataService = metadataService;
+        this.config = config;
     }
 
     /**
@@ -60,13 +70,25 @@ public class GeometryController {
      * @return Redirect to the versioned geometry
      */
     @GetMapping("/geometry/latest/{osmId}")
-    public ResponseEntity<Void> getLatestGeometry(@PathVariable long osmId) {
+    public ResponseEntity<Void> getLatestGeometry(@PathVariable long osmId,
+                                                  @RequestParam(required = false) String date,
+                                                  @RequestParam(required = false) String history) {
         String currentDataVersion = metadataService.getDataVersion();
         String redirectUrl = String.format("/api/v1/geometry/%s/%d", currentDataVersion, osmId);
+        List<String> params = new ArrayList<>();
+        if (date != null && !date.isBlank()) {
+            params.add("date=" + java.net.URLEncoder.encode(date, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        if (history != null && !history.isBlank()) {
+            params.add("history=" + java.net.URLEncoder.encode(history, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        if (!params.isEmpty()) {
+            redirectUrl += "?" + String.join("&", params);
+        }
         logger.debug("Redirecting /geometry/latest/{} to {}", osmId, redirectUrl);
-        return ResponseEntity.status(HttpStatus.FOUND) // 302 Found
+        return ResponseEntity.status(HttpStatus.FOUND)
                 .location(URI.create(redirectUrl))
-                .header("Cache-Control", "public, max-age=86400") // Cache redirect for 1 day
+                .header("Cache-Control", "public, max-age=86400")
                 .build();
     }
     
@@ -75,29 +97,86 @@ public class GeometryController {
      * 
      * @param dataVersion The data version identifier (for cache busting)
      * @param osmId OSM relation ID
-     * @return Boundary geometry in GeoJSON format
+     * @param date Optional date snapshot
+     * @param history Optional history mode (none, summary, full)
+     * @return Boundary geometry in GeoJSON format, or a history wrapper
      */
     @GetMapping("/geometry/{dataVersion}/{osmId}")
-    public ResponseEntity<GeoJsonGeometry> getGeometry(@PathVariable String dataVersion, @PathVariable long osmId) {
-        logger.debug("Geometry request for OSM ID: {} (version: {})", osmId, dataVersion);
+    public ResponseEntity<?> getGeometry(@PathVariable String dataVersion,
+                                         @PathVariable long osmId,
+                                         @RequestParam(required = false) String date,
+                                         @RequestParam(required = false) String history) {
+        logger.debug("Geometry request for OSM ID: {} (version: {}, date: {}, history: {})",
+                osmId, dataVersion, date, history);
 
-        // Optional: Validate dataVersion. If the requested version is not the current one,
-        // it might indicate a stale client or a request for old data.
-        // Returning 410 Gone indicates the resource is no longer available at that version.
         String currentDataVersion = metadataService.getDataVersion();
         if (!"unknown".equals(currentDataVersion) && !currentDataVersion.equals(dataVersion)) {
             logger.warn("Requested geometry for old data version {}. Current version is {}. Returning 410 Gone.", dataVersion, currentDataVersion);
-            return ResponseEntity.status(HttpStatus.GONE).build(); // 410 Gone
+            return ResponseEntity.status(HttpStatus.GONE).build();
         }
-        
+
+        Long epoch;
+        HistoryMode historyMode;
         try {
-            GeoJsonGeometry geometry = boundaryService.getBoundaryGeometry(osmId);
+            epoch = HistoryDateParser.parseEpochSeconds(date);
+            historyMode = HistoryMode.parse(history);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().build();
+        }
+        if (epoch != null || historyMode != HistoryMode.NONE) {
+            if (!config.getQueryConfiguration().isHistoryEnabled()) {
+                return ResponseEntity.badRequest().build();
+            }
+            if (!metadataService.isHistoryAvailable()) {
+                return ResponseEntity.badRequest().build();
+            }
+        }
+
+        try {
+            if (historyMode == HistoryMode.FULL) {
+                BoundaryService.BoundaryVersionInfo current = boundaryService.getBoundaryVersion(osmId, epoch);
+                List<BoundaryService.BoundaryVersionInfo> allVersions = boundaryService.getBoundaryHistory(osmId);
+                if (current == null && epoch == null && !allVersions.isEmpty()) {
+                    current = allVersions.getLast();
+                }
+                if (current == null) {
+                    throw new POINotFoundException("No boundary version active for OSM ID: " + osmId);
+                }
+                Map<String, Object> response = new HashMap<>();
+                response.put("current", current.geometry());
+                response.put("valid_from", HistoryDateParser.formatNullableEpochSeconds(current.validFrom()));
+                response.put("valid_to", HistoryDateParser.formatNullableEpochSeconds(current.validTo()));
+                response.put("version", current.version());
+                response.put("name", current.name());
+                response.put("code", current.code());
+                List<Map<String, Object>> versions = new ArrayList<>();
+                for (BoundaryService.BoundaryVersionInfo info : allVersions) {
+                    Map<String, Object> item = new HashMap<>();
+                    item.put("valid_from", HistoryDateParser.formatNullableEpochSeconds(info.validFrom()));
+                    item.put("valid_to", HistoryDateParser.formatNullableEpochSeconds(info.validTo()));
+                    item.put("version", info.version());
+                    item.put("level", info.level());
+                    item.put("name", info.name());
+                    item.put("code", info.code());
+                    item.put("geometry", info.geometry());
+                    versions.add(item);
+                }
+                response.put("history", versions);
+                return ResponseEntity.ok()
+                        .header("X-Result-Count", "1")
+                        .header("Cache-Control", "public, max-age=3600")
+                        .body(response);
+            }
+
+            GeoJsonGeometry geometry = boundaryService.getBoundaryGeometry(osmId, epoch);
             return ResponseEntity.ok()
                 .header("X-Result-Count", "1")
-                .header("Cache-Control", "public, max-age=31536000, immutable") // Long-term caching for immutable data
+                .header("Cache-Control", epoch == null
+                        ? "public, max-age=31536000, immutable"
+                        : "public, max-age=3600")
                 .body(geometry);
         } catch (POINotFoundException e) {
-            throw e; // Let Spring handle the 404 response
+            throw e;
         } catch (Exception e) {
             logger.error("Error retrieving geometry for OSM ID {} (version {}): {}", osmId, dataVersion, e.getMessage());
             throw new RuntimeException("Internal error retrieving geometry", e);

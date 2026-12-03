@@ -106,6 +106,12 @@ public class MetadataService {
         metadataMap.put("gridLevel", metadata.gridLevel());
         metadataMap.put("paikkaVersion", metadata.paikkaVersion());
         metadataMap.put("geometryFormat", metadata.geometryFormat() != null ? metadata.geometryFormat() : "wkb");
+        metadataMap.put("historyEnabled", Boolean.TRUE.equals(metadata.historyEnabled()));
+        metadataMap.put("historySchemaVersion", metadata.historySchemaVersion() != null ? metadata.historySchemaVersion() : 0);
         return Collections.unmodifiableMap(metadataMap);
+    }
+
+    public boolean isHistoryAvailable() {
+        return metadata != null && Boolean.TRUE.equals(metadata.historyEnabled());
     }
 }
