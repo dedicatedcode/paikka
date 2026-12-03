@@ -110,7 +110,10 @@ Options:
   --history                   Import an OSM history extract and store the historical timelines
                               (env: HISTORY_ENABLED=true). Downloads the full-history planet file,
                               uses the two-pass history filter and imports with --history.
-                              Requires a Paikka image that supports historical data.
+                              The large filter scratch file is written to <DOWNLOAD_DIR>/tmp.
+                              Requires a Paikka image with prepare-history support. For a local
+                              build: docker build -t paikka:history . and use
+                              --docker-image paikka:history --no-pull.
   --docker-image IMAGE        Docker image used for filtering and importing
                               (env: DOCKER_IMAGE, default: dedicatedcode/paikka:latest)
   --no-pull                   Do not pull the Docker image before use; useful for local
@@ -507,6 +510,31 @@ local_pull_docker_image() {
 local_filter_pbf() {
     log "LOCAL: Filtering PBF file"
     local filter_start_ts filter_end_ts filter_input_path
+
+    # Historical filtering needs a Paikka image that contains the
+    # prepare-history entrypoint and scripts/filter_history.sh. Without this
+    # check an older image would silently fall through to server mode.
+    if [ "$HISTORY_ENABLED" = "true" ]; then
+        if ! sudo docker run --rm --entrypoint /bin/sh "$DOCKER_IMAGE" \
+                -c 'test -x /app/filter_history.sh'; then
+            echo "ERROR: Docker image '$DOCKER_IMAGE' does not support historical imports." >&2
+            echo "       It has no /app/filter_history.sh, so it cannot run prepare-history." >&2
+            echo "" >&2
+            echo "Build a local image from this repository first:" >&2
+            echo "  cd $(pwd)" >&2
+            echo "  mvn -DskipTests package" >&2
+            echo "  docker build -t paikka:history ." >&2
+            echo "" >&2
+            echo "Then rerun with:" >&2
+            echo "  ./scripts/update.sh --history --docker-image paikka:history --no-pull ..." >&2
+            if [ -n "${REMOTE_HOST:-}" ]; then
+                echo "" >&2
+                echo "For remote deployment, push paikka:history to a registry and pass" >&2
+                echo "--remote-docker-image <registry>/paikka:history as well." >&2
+            fi
+            exit 1
+        fi
+    fi
     if [ -n "$PBF_INPUT_PATH" ]; then
         INPUT_DIR="$(dirname "$PBF_INPUT_PATH")"
         INPUT_FILE="$(basename "$PBF_INPUT_PATH")"
@@ -516,15 +544,31 @@ local_filter_pbf() {
     fi
 
     local filter_command="prepare"
+    local filter_tmp_args=()
     if [ "$HISTORY_ENABLED" = "true" ]; then
         filter_command="prepare-history"
+
+        # The history filter writes a large intermediate file to
+        # ${TMPDIR:-/tmp}. Inside the container /tmp lives on Docker's overlay
+        # filesystem (usually the host root disk), which is often far too small
+        # for a full-history planet. Make TMPDIR point at a directory on the
+        # same volume as DOWNLOAD_DIR instead, so the intermediate file does
+        # not fill up the host root filesystem.
+        local filter_tmp_dir="$DOWNLOAD_DIR/tmp"
+        mkdir -p "$filter_tmp_dir"
+        # Behave like /tmp: writable by any user in the container, regardless of
+        # how host and container UIDs map.
+        chmod 1777 "$filter_tmp_dir"
+        # Remove stale intermediate files left behind by an interrupted run.
+        rm -f "$filter_tmp_dir"/paikka-history-ids.*.osm.pbf
+        filter_tmp_args=(-e TMPDIR=/tmp -v "$filter_tmp_dir":/tmp)
     fi
 
     filter_start_ts=$(date +%s)
     if [ -n "$PBF_INPUT_PATH" ]; then
-        sudo docker run --rm -v "$INPUT_DIR":/input -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/input/$INPUT_FILE" "/data/$PBF_FILTERED_FILE"
+        sudo docker run --rm "${filter_tmp_args[@]}" -v "$INPUT_DIR":/input -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/input/$INPUT_FILE" "/data/$PBF_FILTERED_FILE"
     else
-        sudo docker run --rm -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/data/$PBF_INPUT_FILE" "/data/$PBF_FILTERED_FILE"
+        sudo docker run --rm "${filter_tmp_args[@]}" -v "$DOWNLOAD_DIR":/data "$DOCKER_IMAGE" "$filter_command" "/data/$PBF_INPUT_FILE" "/data/$PBF_FILTERED_FILE"
     fi
     filter_end_ts=$(date +%s)
 
@@ -572,6 +616,10 @@ local_cleanup_pbf() {
 
     cd "$DOWNLOAD_DIR"
     rm -f "$PBF_FILTERED_FILE" "$PBF_INPUT_FILE"
+    if [ "$HISTORY_ENABLED" = "true" ]; then
+        rm -f "$DOWNLOAD_DIR/tmp"/paikka-history-ids.*.osm.pbf
+        rmdir "$DOWNLOAD_DIR/tmp" 2>/dev/null || true
+    fi
     echo "Deleted '$DOWNLOAD_DIR/$PBF_FILTERED_FILE' and '$DOWNLOAD_DIR/$PBF_INPUT_FILE'"
 }
 ###
