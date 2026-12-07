@@ -69,6 +69,19 @@ public final class HistorySignificance {
         if (a == null || b == null) {
             return !java.util.Arrays.equals(previous.data(), current.data());
         }
+        return geometryChanged(a, b, toleranceDegrees);
+    }
+
+    /**
+     * Compares already-decoded geometries. This avoids serializing both sides again for every
+     * historical boundary event.
+     */
+    public static boolean geometryChanged(Geometry a, Geometry b, double toleranceDegrees) {
+        boolean previousEmpty = a == null || a.isEmpty();
+        boolean currentEmpty = b == null || b.isEmpty();
+        if (previousEmpty || currentEmpty) {
+            return previousEmpty != currentEmpty;
+        }
         Envelope ea = a.getEnvelopeInternal();
         Envelope eb = b.getEnvelopeInternal();
         double tolerance = Math.max(0, toleranceDegrees);

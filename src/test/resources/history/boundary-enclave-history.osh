@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="paikka-test">
+  <!-- Outer boundary (relation 100) with an enclave modelled as an inner RELATION member
+       (relation 200), not inner ways. The stored outer geometry must have a hole. -->
+  <node id="1" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="0.0" lon="0.0"/>
+  <node id="2" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="10.0" lon="0.0"/>
+  <node id="3" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="10.0" lon="10.0"/>
+  <node id="4" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="0.0" lon="10.0"/>
+  <node id="5" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="4.0" lon="4.0"/>
+  <node id="6" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="6.0" lon="4.0"/>
+  <node id="7" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="6.0" lon="6.0"/>
+  <node id="8" version="1" timestamp="2010-01-01T00:00:00Z" visible="true" lat="4.0" lon="6.0"/>
+
+  <way id="1" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="1"/><nd ref="2"/>
+  </way>
+  <way id="2" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="2"/><nd ref="3"/>
+  </way>
+  <way id="3" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="3"/><nd ref="4"/>
+  </way>
+  <way id="4" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="4"/><nd ref="1"/>
+  </way>
+
+  <way id="5" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="5"/><nd ref="6"/>
+  </way>
+  <way id="6" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="6"/><nd ref="7"/>
+  </way>
+  <way id="7" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="7"/><nd ref="8"/>
+  </way>
+  <way id="8" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <nd ref="8"/><nd ref="5"/>
+  </way>
+
+  <relation id="100" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <member type="way" ref="1" role="outer"/>
+    <member type="way" ref="2" role="outer"/>
+    <member type="way" ref="3" role="outer"/>
+    <member type="way" ref="4" role="outer"/>
+    <member type="relation" ref="200" role="inner"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="boundary" v="administrative"/>
+    <tag k="admin_level" v="8"/>
+    <tag k="name" v="OuterTown"/>
+  </relation>
+
+  <relation id="200" version="1" timestamp="2010-01-01T00:00:00Z" visible="true">
+    <member type="way" ref="5" role="outer"/>
+    <member type="way" ref="6" role="outer"/>
+    <member type="way" ref="7" role="outer"/>
+    <member type="way" ref="8" role="outer"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="boundary" v="administrative"/>
+    <tag k="admin_level" v="8"/>
+    <tag k="name" v="InnerTown"/>
+  </relation>
+</osm>

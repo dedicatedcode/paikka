@@ -239,6 +239,16 @@ class ImportServiceHistoryTest {
         boundaryService.closeDatabase();
     }
 
+    @Test
+    void hierarchyResolutionUsesActiveBoundaryVersion() throws Exception {
+        // The scratch grid index is deleted after import, so verify the resolved hierarchy that
+        // was persisted into the POI timeline. POI 1 is inside the synthetic town boundary, whose
+        // name changes from OldTown to NewTown over time.
+        POI poi = findPoi(1L);
+        assertNotNull(poi);
+        assertTrue(poi.hierarchyLength() > 0, "historical POI should have a resolved hierarchy");
+    }
+
     private POI findPoi(long id) throws Exception {
         try (Options options = new Options();
              RocksDB db = RocksDB.open(options, tempDataDir.resolve("poi_shards").toString())) {

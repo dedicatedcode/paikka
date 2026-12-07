@@ -54,23 +54,33 @@ public class GeometryHelper {
     }
 
 
-    private static Object extractPolygonCoordinates(Geometry polygon) {
+    private static Object extractPolygonCoordinates(Geometry geometry) {
         try {
-            // Get exterior ring coordinates
-            org.locationtech.jts.geom.Coordinate[] coords = polygon.getCoordinates();
-            double[][] ring = new double[coords.length][2];
-
-            for (int i = 0; i < coords.length; i++) {
-                ring[i][0] = coords[i].x; // longitude
-                ring[i][1] = coords[i].y; // latitude
+            if (!(geometry instanceof org.locationtech.jts.geom.Polygon polygon)) {
+                return null;
             }
-
-            // GeoJSON polygon format: [[[x,y],[x,y],...]]
-            return new double[][][]{ring};
+            // GeoJSON polygon format is an array of rings: the exterior ring followed by
+            // zero or more interior rings. Using polygon.getCoordinates() would concatenate
+            // shell and holes into one self-intersecting ring and silently drop the holes.
+            List<double[][]> rings = new ArrayList<>(1 + polygon.getNumInteriorRing());
+            rings.add(toRing(polygon.getExteriorRing().getCoordinates()));
+            for (int i = 0; i < polygon.getNumInteriorRing(); i++) {
+                rings.add(toRing(polygon.getInteriorRingN(i).getCoordinates()));
+            }
+            return rings.toArray(new double[0][][]);
         } catch (Exception e) {
             logger.warn("Failed to extract polygon coordinates: {}", e.getMessage());
             return null;
         }
+    }
+
+    private static double[][] toRing(org.locationtech.jts.geom.Coordinate[] coords) {
+        double[][] ring = new double[coords.length][2];
+        for (int i = 0; i < coords.length; i++) {
+            ring[i][0] = coords[i].x;
+            ring[i][1] = coords[i].y;
+        }
+        return ring;
     }
 
     private static Object extractMultiPolygonCoordinates(Geometry multiPolygon) {

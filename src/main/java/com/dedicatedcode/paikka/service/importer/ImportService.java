@@ -31,7 +31,9 @@ import com.dedicatedcode.paikka.service.importer.ImportStatistics.Kind;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.geometry.S2CellId;
+import com.google.common.geometry.S2CellUnion;
 import com.google.common.geometry.S2LatLng;
+import com.google.common.geometry.S2LatLngRect;
 import com.google.common.geometry.S2Polygon;
 import com.google.common.geometry.S2RegionCoverer;
 import com.google.flatbuffers.FlatBufferBuilder;
@@ -41,7 +43,7 @@ import de.topobyte.osm4j.pbf.seq.PbfIterator;
 import org.locationtech.jts.algorithm.construct.MaximumInscribedCircle;
 import org.locationtech.jts.geom.*;
 import org.locationtech.jts.io.WKBWriter;
-import org.locationtech.jts.operation.polygonize.Polygonizer;
+import org.locationtech.jts.operation.union.UnaryUnionOp;
 import org.rocksdb.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -72,6 +74,19 @@ public class ImportService {
     private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
     private static final int POI_EMIT_BATCH_SIZE = 2000;
     private static final int HISTORY_MAGIC = 0x50414948; // "PAIH"
+    /**
+     * Safety limits for the level-12 boundary grid. Germany needs roughly 100k cells; the
+     * limits are deliberately high enough for large countries but stop a malformed historical
+     * geometry from exhausting the heap while the S2 coverer is subdividing.
+     */
+    private static final long MAX_BOUNDARY_GRID_CELLS = 20_000_000L;
+    private static final double MAX_BOUNDARY_GRID_AREA_DEG2 = 20_000.0;
+    /**
+     * S2's coverer budget is the number of covering cells, not the number of level-12 cells.
+     * A large budget therefore produces very coarse cells that expand to an enormous level-12
+     * union. The default budget of 8 keeps the coverer bounded while still covering the shape.
+     */
+    private static final int BOUNDARY_GRID_COVERER_MAX_CELLS = 8;
     private final S2Helper s2Helper;
     private final GeometrySimplificationService geometrySimplificationService;
     private final PaikkaConfiguration config;
@@ -83,10 +98,13 @@ public class ImportService {
 
     private final AtomicLong sequence = new AtomicLong(0);
     private final AtomicLong buildingSequence = new AtomicLong(0);
-    private RocksIterator historicalNodeIterator;
-    private RocksIterator historicalWayIterator;
-    private RocksIterator historicalNodeTimelineIterator;
-    private RocksIterator historicalWayTimelineIterator;
+    // RocksDB iterators are not thread-safe. Historical resolution now runs on many threads,
+    // so each thread gets its own iterator per database and all of them are closed at cleanup.
+    private final ThreadLocal<RocksIterator> historicalNodeIterator = new ThreadLocal<>();
+    private final ThreadLocal<RocksIterator> historicalWayIterator = new ThreadLocal<>();
+    private final ThreadLocal<RocksIterator> historicalNodeTimelineIterator = new ThreadLocal<>();
+    private final ThreadLocal<RocksIterator> historicalWayTimelineIterator = new ThreadLocal<>();
+    private final Set<RocksIterator> openHistoricalIterators = ConcurrentHashMap.newKeySet();
 
     public ImportService(S2Helper s2Helper, GeometrySimplificationService geometrySimplificationService, PaikkaConfiguration config, @Value("${paikka.version:1.0.0}") String version) {
         this.s2Helper = s2Helper;
@@ -173,7 +191,7 @@ public class ImportService {
         stats.startProgressReporter();
         RuntimeException importFailure = null;
 
-        try (Cache sharedCache = new LRUCache(2 * 1024 * 1024 * 1024L)) {            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
+        try (Cache sharedCache = new LRUCache(256L * 1024 * 1024)) {            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
                     .setBlockCache(sharedCache)
                     .setBlockSize(64 * 1024)
                     .setEnableIndexCompression(true)
@@ -190,14 +208,14 @@ public class ImportService {
                     .setCreateIfMissing(true)
                     .setTableFormatConfig(tableConfig)
                     .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                    .setWriteBufferSize(256 * 1024 * 1024);
+                    .setWriteBufferSize(32 * 1024 * 1024);
 
             Options nodeOpts = new Options()
                     .setCreateIfMissing(true)
                     .setTableFormatConfig(tableConfig)
                     .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                    .setWriteBufferSize(512 * 1024 * 1024)
-                    .setMaxWriteBufferNumber(3)
+                    .setWriteBufferSize(64 * 1024 * 1024)
+                    .setMaxWriteBufferNumber(2)
                     .setLevel0FileNumCompactionTrigger(4);
 
             Options appendOpts = new Options()
@@ -209,24 +227,24 @@ public class ImportService {
                     .setCreateIfMissing(true)
                     .setTableFormatConfig(tableConfig)
                     .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                    .setWriteBufferSize(512 * 1024 * 1024)
-                    .setMaxWriteBufferNumber(3)
+                    .setWriteBufferSize(64 * 1024 * 1024)
+                    .setMaxWriteBufferNumber(2)
                     .setLevel0FileNumCompactionTrigger(4);
 
             Options wayIndexOpts = new Options()
                     .setCreateIfMissing(true)
                     .setTableFormatConfig(tableConfig)
                     .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                    .setWriteBufferSize(512 * 1024 * 1024)
-                    .setMaxWriteBufferNumber(3)
+                    .setWriteBufferSize(64 * 1024 * 1024)
+                    .setMaxWriteBufferNumber(2)
                     .setLevel0FileNumCompactionTrigger(4);
 
             Options neededNodesOpts = new Options()
                     .setCreateIfMissing(true)
                     .setTableFormatConfig(tableConfig)
                     .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                    .setWriteBufferSize(512 * 1024 * 1024)
-                    .setMaxWriteBufferNumber(3)
+                    .setWriteBufferSize(64 * 1024 * 1024)
+                    .setMaxWriteBufferNumber(2)
                     .setLevel0FileNumCompactionTrigger(4);
 
             try (RocksDB shardsDb = RocksDB.open(poiShardsOpts, shardsDbPath.toString());
@@ -379,10 +397,6 @@ public class ImportService {
         stats.setCurrentPhase(4, "1.2b: Grouping historical POI/building versions");
         stats.setQueueCapacity(0);
         stats.resetQueueItems();
-        historicalNodeIterator = nodeVersionDb.newIterator();
-        historicalWayIterator = wayVersionDb.newIterator();
-        historicalNodeTimelineIterator = nodeVersionDb.newIterator();
-        historicalWayTimelineIterator = wayVersionDb.newIterator();
         try {
             groupHistoricalVersions(poiVersionDb, nodeVersionDb, poiIndexDb, stats);
 
@@ -400,22 +414,17 @@ public class ImportService {
             stats.setCurrentPhase(9, "2.3: Compacting historical Buildings");
             compactBuildingShards(appendBuildingDb, buildingsDb, stats);
         } finally {
-            if (historicalNodeIterator != null) {
-                historicalNodeIterator.close();
-                historicalNodeIterator = null;
+            for (RocksIterator it : openHistoricalIterators) {
+                try {
+                    it.close();
+                } catch (Exception ignored) {
+                }
             }
-            if (historicalWayIterator != null) {
-                historicalWayIterator.close();
-                historicalWayIterator = null;
-            }
-            if (historicalNodeTimelineIterator != null) {
-                historicalNodeTimelineIterator.close();
-                historicalNodeTimelineIterator = null;
-            }
-            if (historicalWayTimelineIterator != null) {
-                historicalWayTimelineIterator.close();
-                historicalWayTimelineIterator = null;
-            }
+            openHistoricalIterators.clear();
+            historicalNodeIterator.remove();
+            historicalWayIterator.remove();
+            historicalNodeTimelineIterator.remove();
+            historicalWayTimelineIterator.remove();
         }
         stats.stop();
         stats.printPhaseSummary("PASS 2", pass2Start);
@@ -564,6 +573,7 @@ public class ImportService {
                     long timestamp = entityTimestampSeconds(way);
                     boolean visible = isVisible(way);
                     WayVersionRec rec = new WayVersionRec();
+                    rec.wayId = way.getId();
                     rec.timestamp = timestamp;
                     rec.version = entityVersion(way);
                     rec.visible = visible;
@@ -700,45 +710,159 @@ public class ImportService {
                                          RocksDB nodeVersionDb,
                                          RocksDB poiIndexDb,
                                          ImportStatistics stats) throws Exception {
-        stats.incrementActiveThreads();
-        try (RocksBatchWriter indexWriter = new RocksBatchWriter(poiIndexDb, 2_000, stats);
-             RocksIterator it = poiVersionDb.newIterator()) {
-            it.seekToFirst();
-            byte currentKind = 0;
-            long currentId = Long.MIN_VALUE;
-            List<PoiVersionRec> versions = new ArrayList<>();
-            while (it.isValid()) {
-                byte[] key = it.key();
-                byte kind = key[0];
-                long id = bytesToLong(key, 1);
-                if (kind != currentKind || id != currentId) {
-                    if (!versions.isEmpty()) {
-                        buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
-                        stats.incrementHistoryGroupsProcessed();
-                        versions.clear();
-                    }
-                    currentKind = kind;
-                    currentId = id;
-                }
-                stats.incrementHistoryVersionsRead();
-                versions.add(decodePoiVersionRec(it.value(), kind, id, bytesToLong(key, 9)));
-                it.next();
-            }
-            if (!versions.isEmpty()) {
-                buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter);
-                stats.incrementHistoryGroupsProcessed();
-            }
-            indexWriter.flush();
-        } finally {
-            stats.decrementActiveThreads();
+        try {
+            stats.setHistoryVersionsTotal(poiVersionDb.getLongProperty("rocksdb.estimate-num-keys"));
+        } catch (RocksDBException e) {
+            // Reporting only; grouping still works without a total.
+            stats.setHistoryVersionsTotal(0);
         }
+
+        int requestedThreads = Math.max(1, config.getImportConfiguration().getThreads());
+        // Grouping is unbalanced: way versions dominate because each way resolves node geometry,
+        // while node versions are cheap. Rather than statically splitting threads between the two
+        // kinds, hand out many entity-aligned chunks from one shared queue so a thread that
+        // finishes its node chunk immediately starts on the much heavier way chunks.
+        List<HistoryGroupRange> ranges = historicalGroupRanges(poiVersionDb, requestedThreads);
+        int numThreads = Math.min(requestedThreads, Math.max(1, ranges.size()));
+        AtomicInteger nextRange = new AtomicInteger(0);
+        CountDownLatch latch = new CountDownLatch(numThreads);
+
+        try (ExecutorService executor = createExecutorService(numThreads)) {
+            for (int t = 0; t < numThreads; t++) {
+                executor.submit(() -> {
+                    stats.incrementActiveThreads();
+                    try (RocksBatchWriter indexWriter = new RocksBatchWriter(poiIndexDb, 2_000, stats);
+                         RocksIterator it = poiVersionDb.newIterator()) {
+                        int index;
+                        while ((index = nextRange.getAndIncrement()) < ranges.size()) {
+                            processHistoryGroupRange(ranges.get(index), it, nodeVersionDb, indexWriter, stats);
+                        }
+                    } catch (Exception e) {
+                        stats.recordError(ImportStatistics.Stage.PASS, Kind.READ, null, "history-grouping", e);
+                    } finally {
+                        stats.decrementActiveThreads();
+                        latch.countDown();
+                    }
+                });
+            }
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        stats.setHistoryVersionsTotal(stats.getHistoryVersionsRead());
+        stats.printHistoryGroupingSummary();
+    }
+
+    private void processHistoryGroupRange(HistoryGroupRange range,
+                                          RocksIterator it,
+                                          RocksDB nodeVersionDb,
+                                          RocksBatchWriter indexWriter,
+                                          ImportStatistics stats) throws Exception {
+        byte currentKind = 0;
+        long currentId = Long.MIN_VALUE;
+        List<PoiVersionRec> versions = new ArrayList<>();
+        it.seek(range.startKey());
+        while (it.isValid()) {
+            byte[] key = it.key();
+            if (range.endKey() != null && Arrays.compareUnsigned(key, range.endKey()) >= 0) {
+                break;
+            }
+            byte kind = key[0];
+            long id = bytesToLong(key, 1);
+            if (kind != currentKind || id != currentId) {
+                if (!versions.isEmpty()) {
+                    buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter, stats);
+                    stats.incrementHistoryGroupsProcessed();
+                    versions.clear();
+                }
+                currentKind = kind;
+                currentId = id;
+            }
+            stats.incrementHistoryVersionsRead();
+            versions.add(decodePoiVersionRec(it.value(), kind, id, bytesToLong(key, 9)));
+            it.next();
+        }
+        if (!versions.isEmpty()) {
+            buildAndStorePoiTimeline(currentKind, currentId, versions, nodeVersionDb, indexWriter, stats);
+            stats.incrementHistoryGroupsProcessed();
+        }
+    }
+
+    /**
+     * Builds entity-aligned ranges over the (kind, id) key prefix. Every range starts at the first
+     * possible key of an entity, so a single entity's history is never divided. Way ranges come
+     * first and are more numerous because they are the expensive kind.
+     */
+    private List<HistoryGroupRange> historicalGroupRanges(RocksDB poiVersionDb, int requestedThreads) {
+        boolean hasNodes = false;
+        boolean hasWays = false;
+        long minNodeId = 0, maxNodeId = 0, minWayId = 0, maxWayId = 0;
+
+        try (RocksIterator it = poiVersionDb.newIterator()) {
+            it.seek(versionedKeyStart((byte) 'N', 0L));
+            if (it.isValid() && it.key()[0] == 'N') {
+                hasNodes = true;
+                minNodeId = bytesToLong(it.key(), 1);
+                it.seekForPrev(versionedKeyStart((byte) 'N', Long.MAX_VALUE));
+                maxNodeId = it.isValid() && it.key()[0] == 'N' ? bytesToLong(it.key(), 1) : minNodeId;
+            }
+            it.seek(versionedKeyStart((byte) 'W', 0L));
+            if (it.isValid() && it.key()[0] == 'W') {
+                hasWays = true;
+                minWayId = bytesToLong(it.key(), 1);
+                it.seekToLast();
+                maxWayId = it.isValid() && it.key()[0] == 'W' ? bytesToLong(it.key(), 1) : minWayId;
+            }
+        }
+
+        int threads = Math.max(1, requestedThreads);
+        List<HistoryGroupRange> ranges = new ArrayList<>();
+        if (hasWays) {
+            ranges.addAll(kindRanges((byte) 'W', minWayId, maxWayId, threads * 8, null));
+        }
+        if (hasNodes) {
+            byte[] nodeLastEnd = hasWays ? versionedKeyStart((byte) 'W', 0L) : null;
+            ranges.addAll(kindRanges((byte) 'N', minNodeId, maxNodeId, threads * 4, nodeLastEnd));
+        }
+        return ranges;
+    }
+
+    private List<HistoryGroupRange> kindRanges(byte kind, long minId, long maxId, int count, byte[] lastEnd) {
+        List<HistoryGroupRange> ranges = new ArrayList<>();
+        if (count <= 0) return ranges;
+        for (int i = 0; i < count; i++) {
+            long startId = minId + (long) (((double) (maxId - minId)) * i / count);
+            byte[] startKey = versionedKeyStart(kind, startId);
+            byte[] endKey;
+            if (i + 1 < count) {
+                long nextId = minId + (long) (((double) (maxId - minId)) * (i + 1) / count);
+                endKey = versionedKeyStart(kind, nextId);
+            } else {
+                endKey = lastEnd;
+            }
+            ranges.add(new HistoryGroupRange(startKey, endKey));
+        }
+        return ranges;
+    }
+
+    private record HistoryGroupRange(byte[] startKey, byte[] endKey) {
+    }
+
+    private static byte[] versionedKeyStart(byte kind, long id) {
+        byte[] key = new byte[9];
+        key[0] = kind;
+        ByteBuffer.wrap(key, 1, 8).putLong(id);
+        return key;
     }
 
     private void buildAndStorePoiTimeline(byte kind,
                                           long id,
                                           List<PoiVersionRec> versions,
                                           RocksDB nodeVersionDb,
-                                          RocksBatchWriter indexWriter) throws Exception {
+                                          RocksBatchWriter indexWriter,
+                                          ImportStatistics stats) throws Exception {
         versions.sort(Comparator.comparingLong((PoiVersionRec v) -> v.timestamp)
                 .thenComparingInt(v -> v.version));
         Map<Long, PoiVersionRec> events = new java.util.TreeMap<>();
@@ -801,6 +925,10 @@ public class ImportService {
             return;
         }
 
+        if (kind == 'W' && timeline.stream().anyMatch(e -> "building".equals(e.type()))) {
+            stats.incrementBuildingsExpected();
+        }
+
         int maxEntries = config.getImportConfiguration().getHistoryMaxEntries();
         if (maxEntries > 0 && timeline.size() > maxEntries) {
             timeline = new ArrayList<>(timeline.subList(timeline.size() - maxEntries, timeline.size()));
@@ -835,25 +963,16 @@ public class ImportService {
         ByteBuffer.wrap(start).putLong(nodeId).putLong(fromExclusive + 1);
         List<Long> result = new ArrayList<>();
         try {
-            RocksIterator it = historicalNodeTimelineIterator;
-            boolean owned = false;
-            if (it == null) {
-                it = nodeVersionDb.newIterator();
-                owned = true;
-            }
-            try {
-                it.seek(start);
-                while (it.isValid()) {
-                    byte[] key = it.key();
-                    ByteBuffer bb = ByteBuffer.wrap(key);
-                    long id = bb.getLong(0);
-                    long timestamp = bb.getLong(8);
-                    if (id != nodeId || timestamp >= toExclusive) break;
-                    result.add(timestamp);
-                    it.next();
-                }
-            } finally {
-                if (owned) it.close();
+            RocksIterator it = threadIterator(historicalNodeTimelineIterator, nodeVersionDb);
+            it.seek(start);
+            while (it.isValid()) {
+                byte[] key = it.key();
+                ByteBuffer bb = ByteBuffer.wrap(key);
+                long id = bb.getLong(0);
+                long timestamp = bb.getLong(8);
+                if (id != nodeId || timestamp >= toExclusive) break;
+                result.add(timestamp);
+                it.next();
             }
         } catch (Exception ignored) {
         }
@@ -930,25 +1049,30 @@ public class ImportService {
         return coords.size() >= 2 ? coords : null;
     }
 
+    /**
+     * Returns this thread's iterator for a version database, creating and registering it on first
+     * use. The iterator is closed when the historical pass finishes.
+     */
+    private RocksIterator threadIterator(ThreadLocal<RocksIterator> holder, RocksDB db) {
+        RocksIterator it = holder.get();
+        if (it == null) {
+            it = db.newIterator();
+            holder.set(it);
+            openHistoricalIterators.add(it);
+        }
+        return it;
+    }
+
     private NodeVersionRec resolveNodeAt(long nodeId, long timestamp, RocksDB nodeVersionDb) {
         byte[] key = new byte[16];
         ByteBuffer.wrap(key).putLong(nodeId).putLong(timestamp);
         try {
-            RocksIterator it = historicalNodeIterator;
-            boolean owned = false;
-            if (it == null) {
-                it = nodeVersionDb.newIterator();
-                owned = true;
-            }
-            try {
-                it.seekForPrev(key);
-                if (!it.isValid()) return null;
-                byte[] found = it.key();
-                if (ByteBuffer.wrap(found).getLong(0) != nodeId) return null;
-                return decodeNodeVersionRec(it.value(), ByteBuffer.wrap(found).getLong(8));
-            } finally {
-                if (owned) it.close();
-            }
+            RocksIterator it = threadIterator(historicalNodeIterator, nodeVersionDb);
+            it.seekForPrev(key);
+            if (!it.isValid()) return null;
+            byte[] found = it.key();
+            if (ByteBuffer.wrap(found).getLong(0) != nodeId) return null;
+            return decodeNodeVersionRec(it.value(), ByteBuffer.wrap(found).getLong(8));
         } catch (Exception e) {
             return null;
         }
@@ -958,21 +1082,12 @@ public class ImportService {
         byte[] key = new byte[16];
         ByteBuffer.wrap(key).putLong(wayId).putLong(timestamp);
         try {
-            RocksIterator it = historicalWayIterator;
-            boolean owned = false;
-            if (it == null) {
-                it = wayVersionDb.newIterator();
-                owned = true;
-            }
-            try {
-                it.seekForPrev(key);
-                if (!it.isValid()) return null;
-                byte[] found = it.key();
-                if (ByteBuffer.wrap(found).getLong(0) != wayId) return null;
-                return decodeWayVersionRec(it.value(), ByteBuffer.wrap(found).getLong(8));
-            } finally {
-                if (owned) it.close();
-            }
+            RocksIterator it = threadIterator(historicalWayIterator, wayVersionDb);
+            it.seekForPrev(key);
+            if (!it.isValid()) return null;
+            byte[] found = it.key();
+            if (ByteBuffer.wrap(found).getLong(0) != wayId) return null;
+            return decodeWayVersionRec(it.value(), wayId, ByteBuffer.wrap(found).getLong(8));
         } catch (Exception e) {
             return null;
         }
@@ -984,150 +1099,562 @@ public class ImportService {
                                                            RocksDB gridIndexDb,
                                                            RocksDB boundariesDb,
                                                            ImportStatistics stats) throws Exception {
-        stats.incrementActiveThreads();
-        try (RocksBatchWriter boundariesWriter = new RocksBatchWriter(boundariesDb, 500, stats);
-             RocksIterator it = relVersionDb.newIterator()) {
+        // Building one boundary is independent of the others, and cost varies by orders of
+        // magnitude (a country with thousands of versions vs a small municipality). Schedule
+        // individual relations, largest first, so the expensive ones start early and cannot end
+        // up alone in a late id-range while every other worker is idle.
+        int requestedThreads = Math.max(1, config.getImportConfiguration().getThreads());
+        int workerCount = Math.min(requestedThreads, 6);
+        List<long[]> tasks = boundaryRelationTasks(relVersionDb);
+        if (tasks.isEmpty()) {
+            return;
+        }
+        int numWorkers = Math.min(workerCount, tasks.size());
+        AtomicInteger nextTask = new AtomicInteger(0);
+        CountDownLatch latch = new CountDownLatch(numWorkers);
+
+        try (ExecutorService executor = createExecutorService(numWorkers)) {
+            for (int t = 0; t < numWorkers; t++) {
+                executor.submit(() -> {
+                    stats.incrementActiveThreads();
+                    try (RocksBatchWriter boundariesWriter = new RocksBatchWriter(boundariesDb, 500, stats);
+                         RocksIterator it = relVersionDb.newIterator()) {
+                        int index;
+                        while ((index = nextTask.getAndIncrement()) < tasks.size()) {
+                            processBoundaryRelation(it, tasks.get(index)[0], nodeVersionDb, wayVersionDb,
+                                    gridIndexDb, boundariesWriter, stats);
+                        }
+                    } catch (Exception e) {
+                        stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES,
+                                Kind.READ, null, "boundary-worker", e);
+                    } finally {
+                        stats.decrementActiveThreads();
+                        latch.countDown();
+                    }
+                });
+            }
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        // Relation-member enclaves (e.g. Berlin inside Brandenburg) can only be subtracted once
+        // every boundary geometry exists in the database.
+        applyEnclaveHoles(relVersionDb, boundariesDb, stats);
+    }
+
+    /**
+     * Subtracts inner relation members from their parent boundary. OSM models many enclaves as
+     * {@code type=relation role=inner} members rather than inner ways; those holes are invisible
+     * to the way-only ring builder and must be applied after all boundaries have been stored.
+     */
+    private void applyEnclaveHoles(RocksDB relVersionDb, RocksDB boundariesDb,
+                                   ImportStatistics stats) throws Exception {
+        Map<Long, long[]> enclavesByHost = new HashMap<>();
+        try (RocksIterator it = relVersionDb.newIterator()) {
             it.seekToFirst();
             long currentId = Long.MIN_VALUE;
-            List<RelVersionRec> versions = new ArrayList<>();
+            RelRec latest = null;
             while (it.isValid()) {
                 byte[] key = it.key();
-                long id = ByteBuffer.wrap(key).getLong(0);
+                ByteBuffer bb = ByteBuffer.wrap(key);
+                long id = bb.getLong(0);
+                long timestamp = bb.getLong(8);
                 if (id != currentId) {
-                    if (!versions.isEmpty()) {
-                        stats.incrementBoundariesProcessed();
-                        storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
-                        versions.clear();
+                    if (latest != null && latest.innerRelations != null
+                            && latest.innerRelations.length > 0) {
+                        enclavesByHost.put(currentId, latest.innerRelations);
                     }
                     currentId = id;
+                    latest = null;
                 }
-                versions.add(decodeRelVersionRec(it.value(), id, ByteBuffer.wrap(key).getLong(8)));
+                RelVersionRec version = decodeRelVersionRec(it.value(), id, timestamp);
+                if (version.visible && version.candidate && version.rec != null) {
+                    latest = version.rec;
+                }
                 it.next();
             }
-            if (!versions.isEmpty()) {
-                stats.incrementBoundariesProcessed();
-                storeBoundaryTimeline(currentId, buildBoundaryTimeline(versions, nodeVersionDb, wayVersionDb, stats), boundariesWriter, gridIndexDb);
+            if (latest != null && latest.innerRelations != null && latest.innerRelations.length > 0) {
+                enclavesByHost.put(currentId, latest.innerRelations);
             }
-            boundariesWriter.flush();
-        } finally {
-            stats.decrementActiveThreads();
+        }
+        if (enclavesByHost.isEmpty()) {
+            return;
+        }
+
+        try (RocksBatchWriter writer = new RocksBatchWriter(boundariesDb, 100, stats)) {
+            // A few passes handle nested relation enclaves (state > district > city).
+            for (int pass = 0; pass < 3; pass++) {
+                boolean changed = false;
+                for (Map.Entry<Long, long[]> entry : enclavesByHost.entrySet()) {
+                    changed |= subtractEnclaves(entry.getKey(), entry.getValue(), boundariesDb, writer, stats);
+                }
+                writer.flush();
+                if (!changed) {
+                    break;
+                }
+            }
         }
     }
 
-    private List<BoundaryVersionData> buildBoundaryTimeline(List<RelVersionRec> versions,
+    private boolean subtractEnclaves(long hostId,
+                                     long[] enclaveIds,
+                                     RocksDB boundariesDb,
+                                     RocksBatchWriter writer,
+                                     ImportStatistics stats) throws Exception {
+        byte[] hostData = boundariesDb.get(s2Helper.longToByteArray(hostId));
+        if (hostData == null) {
+            return false;
+        }
+        List<BoundaryVersionData> hostTimeline = decodeStoredBoundary(hostData);
+        if (hostTimeline.isEmpty()) {
+            return false;
+        }
+
+        List<List<BoundaryVersionData>> enclaveTimelines = new ArrayList<>();
+        for (long enclaveId : enclaveIds) {
+            byte[] data = boundariesDb.get(s2Helper.longToByteArray(enclaveId));
+            if (data != null) {
+                List<BoundaryVersionData> timeline = decodeStoredBoundary(data);
+                if (!timeline.isEmpty()) {
+                    enclaveTimelines.add(timeline);
+                }
+            }
+        }
+        if (enclaveTimelines.isEmpty()) {
+            return false;
+        }
+
+        boolean changed = false;
+        List<BoundaryVersionData> updated = new ArrayList<>(hostTimeline.size());
+        for (BoundaryVersionData version : hostTimeline) {
+            org.locationtech.jts.geom.Geometry geometry = version.geometry();
+            if (geometry != null) {
+                try {
+                    geometry = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry);
+                } catch (Exception ignored) {
+                    // keep the original; difference below is still attempted
+                }
+            }
+            List<org.locationtech.jts.geom.Geometry> holes = new ArrayList<>();
+            for (List<BoundaryVersionData> enclaveTimeline : enclaveTimelines) {
+                org.locationtech.jts.geom.Geometry hole = geometryActiveAt(enclaveTimeline, version.validFrom());
+                if (hole != null && !hole.isEmpty()) {
+                    try {
+                        hole = org.locationtech.jts.geom.util.GeometryFixer.fix(hole);
+                    } catch (Exception ignored) {
+                        // use the original enclave geometry
+                    }
+                    holes.add(hole);
+                }
+            }
+            if (!holes.isEmpty() && geometry != null) {
+                try {
+                    org.locationtech.jts.geom.Geometry union = holes.size() == 1
+                            ? holes.getFirst()
+                            : UnaryUnionOp.union(GEOMETRY_FACTORY.createGeometryCollection(
+                                    holes.toArray(new org.locationtech.jts.geom.Geometry[0])));
+                    org.locationtech.jts.geom.Geometry reduced;
+                    try {
+                        reduced = geometry.difference(union);
+                    } catch (org.locationtech.jts.geom.TopologyException first) {
+                        // Floating-point non-noded intersections are a known overlay robustness
+                        // case. Retry on a fixed 1e-7 degree grid (OSM coordinate precision).
+                        try {
+                            reduced = org.locationtech.jts.operation.overlayng.OverlayNG.overlay(
+                                    geometry, union,
+                                    org.locationtech.jts.operation.overlayng.OverlayNG.DIFFERENCE,
+                                    new org.locationtech.jts.geom.PrecisionModel(10_000_000));
+                        } catch (Exception second) {
+                            reduced = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry)
+                                    .difference(org.locationtech.jts.geom.util.GeometryFixer.fix(union));
+                        }
+                    }
+                    org.locationtech.jts.geom.Geometry polygonal = polygonalPart(reduced);
+                    if (polygonal != null && !polygonal.isEmpty()) {
+                        // Clean the result so the stored geometry is valid for GEOS consumers too.
+                        try {
+                            polygonal = org.locationtech.jts.geom.util.GeometryFixer.fix(polygonal);
+                        } catch (Exception ignored) {
+                            polygonal = polygonal.buffer(0);
+                        }
+                        if (polygonal != null && !polygonal.isEmpty()) {
+                            geometry = polygonal;
+                            changed = true;
+                        }
+                    }
+                } catch (Exception e) {
+                    stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES,
+                            Kind.GEOMETRY, hostId, "subtract-relation-enclave", e);
+                }
+            }
+            updated.add(new BoundaryVersionData(version.validFrom(), version.validTo(), version.version(),
+                    version.level(), version.name(), version.code(), geometry));
+        }
+
+        if (changed) {
+            // Drop the inscribed rectangle: it is computed from the outer shape and could sit
+            // inside a new hole, which would make point containment return true there.
+            writer.put(s2Helper.longToByteArray(hostId), serializeBoundary(hostId, updated, false));
+        }
+        return changed;
+    }
+
+    private List<BoundaryVersionData> decodeStoredBoundary(byte[] data) {
+        Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+        List<BoundaryVersionData> timeline = new ArrayList<>(1 + boundary.historyLength());
+        BoundaryVersion reusable = new BoundaryVersion();
+        for (int i = 0; i < boundary.historyLength(); i++) {
+            boundary.history(reusable, i);
+            timeline.add(new BoundaryVersionData(reusable.validFrom(), reusable.validTo(),
+                    reusable.version(), reusable.level(), reusable.name(), reusable.code(),
+                    decodeFlatbufferGeometry(reusable.geometry())));
+        }
+        timeline.add(new BoundaryVersionData(boundary.validFrom(), boundary.validTo(),
+                boundary.version(), boundary.level(), boundary.name(), boundary.code(),
+                decodeFlatbufferGeometry(boundary.geometry())));
+        return timeline;
+    }
+
+    private org.locationtech.jts.geom.Geometry decodeFlatbufferGeometry(
+            com.dedicatedcode.paikka.flatbuffers.Geometry geometry) {
+        if (geometry == null || geometry.dataLength() == 0) {
+            return null;
+        }
+        byte[] data = new byte[geometry.dataLength()];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) geometry.data(i);
+        }
+        return GeometryCodec.decode((byte) geometry.format(), data);
+    }
+
+    private org.locationtech.jts.geom.Geometry geometryActiveAt(List<BoundaryVersionData> timeline,
+                                                                long epochSeconds) {
+        BoundaryVersionData selected = null;
+        for (BoundaryVersionData version : timeline) {
+            if (version.validFrom() <= epochSeconds) {
+                selected = version;
+            } else {
+                break;
+            }
+        }
+        if (selected == null) {
+            selected = timeline.getFirst();
+        }
+        if (selected.validTo() != 0 && epochSeconds >= selected.validTo()) {
+            return null;
+        }
+        return selected.geometry();
+    }
+
+    private void processBoundaryRelation(RocksIterator it,
+                                         long osmId,
+                                         RocksDB nodeVersionDb,
+                                         RocksDB wayVersionDb,
+                                         RocksDB gridIndexDb,
+                                         RocksBatchWriter boundariesWriter,
+                                         ImportStatistics stats) throws Exception {
+        it.seek(entityVersionKeyStart(osmId));
+        List<RelVersionRec> versions = new ArrayList<>();
+        while (it.isValid()) {
+            byte[] key = it.key();
+            long id = ByteBuffer.wrap(key).getLong(0);
+            if (id != osmId) {
+                break;
+            }
+            versions.add(decodeRelVersionRec(it.value(), id, ByteBuffer.wrap(key).getLong(8)));
+            it.next();
+        }
+        if (!versions.isEmpty()) {
+            processBoundaryGroup(osmId, versions, nodeVersionDb, wayVersionDb,
+                    gridIndexDb, boundariesWriter, stats);
+        }
+    }
+
+    /**
+     * Returns one task per relation, ordered by descending version count. Version count is a good
+     * proxy for build cost, and longest-processing-time-first scheduling keeps the tail short.
+     */
+    private List<long[]> boundaryRelationTasks(RocksDB relVersionDb) throws Exception {
+        List<long[]> tasks = new ArrayList<>();
+        try (RocksIterator it = relVersionDb.newIterator()) {
+            it.seekToFirst();
+            long currentId = Long.MIN_VALUE;
+            long count = 0;
+            while (it.isValid()) {
+                long id = ByteBuffer.wrap(it.key()).getLong(0);
+                if (id != currentId) {
+                    if (currentId != Long.MIN_VALUE) {
+                        tasks.add(new long[]{currentId, count});
+                    }
+                    currentId = id;
+                    count = 0;
+                }
+                count++;
+                it.next();
+            }
+            if (currentId != Long.MIN_VALUE) {
+                tasks.add(new long[]{currentId, count});
+            }
+        }
+        tasks.sort((a, b) -> Long.compare(b[1], a[1]));
+        return tasks;
+    }
+
+    private static byte[] entityVersionKeyStart(long id) {
+        byte[] key = new byte[16];
+        ByteBuffer.wrap(key).putLong(id).putLong(0L);
+        return key;
+    }
+
+    private void processBoundaryGroup(long osmId,
+                                      List<RelVersionRec> versions,
+                                      RocksDB nodeVersionDb,
+                                      RocksDB wayVersionDb,
+                                      RocksDB gridIndexDb,
+                                      RocksBatchWriter boundariesWriter,
+                                      ImportStatistics stats) throws Exception {
+        List<BoundaryVersionData> timeline = buildBoundaryTimeline(osmId, versions, nodeVersionDb, wayVersionDb, stats);
+        storeBoundaryTimeline(osmId, timeline, boundariesWriter, gridIndexDb, stats);
+        stats.incrementBoundariesProcessed();
+    }
+
+    private List<BoundaryVersionData> buildBoundaryTimeline(long osmId,
+                                                            List<RelVersionRec> versions,
                                                             RocksDB nodeVersionDb,
                                                             RocksDB wayVersionDb,
                                                             ImportStatistics stats) {
         versions.sort(Comparator.comparingLong((RelVersionRec v) -> v.timestamp)
                 .thenComparingInt(v -> v.version));
-        Map<Long, RelVersionRec> events = new java.util.TreeMap<>();
-        for (int i = 0; i < versions.size(); i++) {
-            RelVersionRec version = versions.get(i);
-            long nextTimestamp = i + 1 < versions.size() ? versions.get(i + 1).timestamp : Long.MAX_VALUE;
-            events.put(version.timestamp, version);
+
+        BoundaryBuildContext context = new BoundaryBuildContext(osmId, nodeVersionDb, wayVersionDb, stats);
+        for (RelVersionRec version : versions) {
             if (version.visible && version.candidate && version.rec != null) {
-                for (long wayId : version.rec.outer) {
-                    for (long wayTimestamp : wayVersionTimestamps(wayId, version.timestamp, nextTimestamp, wayVersionDb)) {
-                        events.putIfAbsent(wayTimestamp, version);
-                    }
-                }
-                for (long wayId : version.rec.inner) {
-                    for (long wayTimestamp : wayVersionTimestamps(wayId, version.timestamp, nextTimestamp, wayVersionDb)) {
-                        events.putIfAbsent(wayTimestamp, version);
-                    }
-                }
+                context.ensureWays(version.rec);
             }
+        }
+
+        Map<Long, BoundaryEvent> events = buildBoundaryEvents(versions, context);
+
+        int latestLevel = latestBoundaryLevel(versions);
+        if (latestLevel <= 6) {
+            // Country/state/region/county geometry is stable at hierarchy scale. Building and
+            // storing thousands of near-identical historical states dominated this phase, so
+            // large units are assembled once from their final state. Municipalities and
+            // districts (level >= 7) keep full per-version history.
+            return buildLatestOnlyBoundaryTimeline(osmId, context, events, latestLevel, stats);
         }
 
         List<BoundaryVersionData> timeline = new ArrayList<>();
         BoundaryVersionData current = null;
+        BoundaryGeometryState state = new BoundaryGeometryState();
         double tolerance = config.getImportConfiguration().getHistoryGeometryTolerance();
 
-        for (Map.Entry<Long, RelVersionRec> event : events.entrySet()) {
-            long timestamp = event.getKey();
-            RelVersionRec version = event.getValue();
-            if (!version.visible || !version.candidate) {
-                if (current != null) {
-                    timeline.add(current.withValidity(current.validFrom(), timestamp));
-                    current = null;
-                }
-                continue;
-            }
-            org.locationtech.jts.geom.Geometry geometry = buildGeometryFromRelVersion(version.rec, timestamp,
-                    wayVersionDb, nodeVersionDb, stats);
-            if (geometry == null || geometry.isEmpty()) {
-                if (current != null) {
-                    timeline.add(current.withValidity(current.validFrom(), timestamp));
-                    current = null;
-                }
-                continue;
-            }
-            if (!geometry.isValid()) {
-                try {
-                    geometry = geometry.buffer(0);
-                } catch (Exception ignored) {
-                    geometry = null;
-                }
-            }
-            if (geometry == null || geometry.isEmpty() || !geometry.isValid()) {
-                continue;
-            }
-            geometry = geometrySimplificationService.simplifyByAdminLevel(geometry, version.rec.level);
-            if (geometry == null || geometry.isEmpty()) continue;
-            if (!geometry.isValid()) {
-                try {
-                    geometry = geometry.buffer(0);
-                } catch (Exception ignored) {
-                    geometry = null;
-                }
-            }
-            if (geometry == null || geometry.isEmpty()) continue;
+        for (Map.Entry<Long, BoundaryEvent> eventEntry : events.entrySet()) {
+            long timestamp = eventEntry.getKey();
+            BoundaryEvent event = eventEntry.getValue();
+            RelVersionRec version = event.relationVersion;
 
-            BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
-                    version.rec.level, version.rec.name, version.rec.code, geometry);
-            if (current == null) {
-                current = next;
-            } else if (boundaryChanged(current, next, tolerance)) {
-                timeline.add(current.withValidity(current.validFrom(), timestamp));
-                current = next;
+            if (!version.visible || !version.candidate || version.rec == null) {
+                if (current != null) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = null;
+                }
+                state.clear();
+                continue;
+            }
+
+            boolean geometryDirty = false;
+            if (state.relationVersion != version.rec) {
+                geometryDirty |= state.applyRelationVersion(version, timestamp, context);
+            }
+            geometryDirty |= state.applyWayChanges(event.changedOuterWays, timestamp, context, true);
+            geometryDirty |= state.applyWayChanges(event.changedInnerWays, timestamp, context, false);
+
+            if (!geometryDirty && current != null && state.geometry != null) {
+                BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
+                        version.rec.level, version.rec.name, version.rec.code, state.geometry);
+                if (boundaryChanged(current, next, tolerance)) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = next;
+                }
+            } else {
+                org.locationtech.jts.geom.Geometry geometry = state.buildGeometry(context, timestamp);
+                if (geometry == null || geometry.isEmpty()) {
+                    if (current != null) {
+                        timeline.add(current.withValidity(current.validFrom(), timestamp));
+                        current = null;
+                    }
+                    state.geometry = null;
+                    continue;
+                }
+                if (!geometry.isValid()) {
+                    try {
+                        geometry = geometry.buffer(0);
+                    } catch (Exception ignored) {
+                        geometry = null;
+                    }
+                }
+                if (geometry == null || geometry.isEmpty() || !geometry.isValid()) {
+                    continue;
+                }
+                geometry = geometrySimplificationService.simplifyByAdminLevel(geometry, version.rec.level);
+                if (geometry == null || geometry.isEmpty()) continue;
+                if (!geometry.isValid()) {
+                    try {
+                        geometry = geometry.buffer(0);
+                    } catch (Exception ignored) {
+                        geometry = null;
+                    }
+                }
+                if (geometry == null || geometry.isEmpty()) continue;
+                state.geometry = geometry;
+
+                BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
+                        version.rec.level, version.rec.name, version.rec.code, geometry);
+                if (current == null) {
+                    current = next;
+                } else if (boundaryChanged(current, next, tolerance)) {
+                    timeline.add(current.withValidity(current.validFrom(), timestamp));
+                    current = next;
+                }
             }
         }
         if (current != null) {
             timeline.add(current);
         }
+
+        int maxEntries = config.getImportConfiguration().getHistoryMaxEntries();
+        if (maxEntries > 0 && timeline.size() > maxEntries) {
+            timeline = new ArrayList<>(timeline.subList(timeline.size() - maxEntries, timeline.size()));
+        }
         return timeline;
     }
 
-    private List<Long> wayVersionTimestamps(long wayId, long fromExclusive, long toExclusive,
-                                            RocksDB wayVersionDb) {
-        if (toExclusive <= fromExclusive) return List.of();
-        byte[] start = new byte[16];
-        ByteBuffer.wrap(start).putLong(wayId).putLong(fromExclusive + 1);
-        List<Long> result = new ArrayList<>();
-        try {
-            RocksIterator it = historicalWayTimelineIterator;
-            boolean owned = false;
-            if (it == null) {
-                it = wayVersionDb.newIterator();
-                owned = true;
+    private int latestBoundaryLevel(List<RelVersionRec> versions) {
+        int level = Integer.MAX_VALUE;
+        for (RelVersionRec version : versions) {
+            if (version.visible && version.candidate && version.rec != null) {
+                level = version.rec.level;
             }
-            try {
-                it.seek(start);
-                while (it.isValid()) {
-                    byte[] key = it.key();
-                    ByteBuffer bb = ByteBuffer.wrap(key);
-                    long id = bb.getLong(0);
-                    long timestamp = bb.getLong(8);
-                    if (id != wayId || timestamp >= toExclusive) break;
-                    result.add(timestamp);
-                    it.next();
-                }
-            } finally {
-                if (owned) it.close();
-            }
-        } catch (Exception ignored) {
         }
-        return result;
+        return level;
+    }
+
+    /**
+     * Builds a single state for a large administrative unit from its final members. This avoids
+     * assembling (and indexing) thousands of nearly identical historical states; the hierarchy
+     * resolves these levels from their latest geometry anyway.
+     */
+    private List<BoundaryVersionData> buildLatestOnlyBoundaryTimeline(long osmId,
+                                                                      BoundaryBuildContext context,
+                                                                      Map<Long, BoundaryEvent> events,
+                                                                      int level,
+                                                                      ImportStatistics stats) {
+        BoundaryGeometryState state = new BoundaryGeometryState();
+        long firstTimestamp = -1;
+        long lastTimestamp = -1;
+        RelVersionRec lastVisible = null;
+
+        for (Map.Entry<Long, BoundaryEvent> eventEntry : events.entrySet()) {
+            long timestamp = eventEntry.getKey();
+            BoundaryEvent event = eventEntry.getValue();
+            RelVersionRec version = event.relationVersion;
+            if (!version.visible || !version.candidate || version.rec == null) {
+                state.clear();
+                lastVisible = null;
+                firstTimestamp = -1;
+                continue;
+            }
+            if (firstTimestamp < 0) {
+                firstTimestamp = timestamp;
+            }
+            if (state.relationVersion != version.rec) {
+                state.applyRelationVersion(version, timestamp, context);
+            }
+            state.applyWayChanges(event.changedOuterWays, timestamp, context, true);
+            state.applyWayChanges(event.changedInnerWays, timestamp, context, false);
+            // Only the final state is needed, so historical coordinate lists must not accumulate.
+            context.clearCoordinateCache();
+            lastTimestamp = timestamp;
+            lastVisible = version;
+        }
+
+        if (lastVisible == null || state.relationVersion == null || lastTimestamp < 0) {
+            return List.of();
+        }
+        org.locationtech.jts.geom.Geometry geometry = state.buildGeometry(context, lastTimestamp);
+        geometry = prepareBoundaryGeometry(geometry, level);
+        if (geometry == null) {
+            return List.of();
+        }
+        long validFrom = firstTimestamp >= 0 ? firstTimestamp : lastTimestamp;
+        return List.of(new BoundaryVersionData(validFrom, 0L, lastVisible.version, level,
+                lastVisible.rec.name, lastVisible.rec.code, geometry));
+    }
+
+    private org.locationtech.jts.geom.Geometry prepareBoundaryGeometry(
+            org.locationtech.jts.geom.Geometry geometry, int level) {
+        if (geometry == null || geometry.isEmpty()) {
+            return null;
+        }
+        if (!geometry.isValid()) {
+            try {
+                geometry = geometry.buffer(0);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        if (geometry == null || geometry.isEmpty()) {
+            return null;
+        }
+        geometry = geometrySimplificationService.simplifyByAdminLevel(geometry, level);
+        if (geometry == null || geometry.isEmpty()) {
+            return null;
+        }
+        // Douglas-Peucker can introduce ring self-intersections that JTS tolerates but GEOS
+        // (and external consumers of the API) reject. These are large static boundaries, so
+        // cleaning once per boundary is cheap.
+        try {
+            geometry = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry);
+        } catch (Exception e) {
+            try {
+                geometry = geometry.buffer(0);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return geometry == null || geometry.isEmpty() ? null : geometry;
+    }
+
+    private Map<Long, BoundaryEvent> buildBoundaryEvents(List<RelVersionRec> versions,
+                                                         BoundaryBuildContext context) {
+        Map<Long, BoundaryEvent> events = new TreeMap<>();
+        for (int i = 0; i < versions.size(); i++) {
+            RelVersionRec version = versions.get(i);
+            long nextTimestamp = i + 1 < versions.size() ? versions.get(i + 1).timestamp : Long.MAX_VALUE;
+            BoundaryEvent relationEvent = events.computeIfAbsent(version.timestamp,
+                    _ -> new BoundaryEvent(version));
+            relationEvent.relationVersion = version;
+            if (!version.visible || !version.candidate || version.rec == null) {
+                continue;
+            }
+            for (long wayId : version.rec.outer) {
+                for (long wayTimestamp : context.geometryChangeTimestamps(wayId, version.timestamp, nextTimestamp)) {
+                    events.computeIfAbsent(wayTimestamp, _ -> new BoundaryEvent(version))
+                            .changedOuterWays.add(wayId);
+                }
+            }
+            for (long wayId : version.rec.inner) {
+                for (long wayTimestamp : context.geometryChangeTimestamps(wayId, version.timestamp, nextTimestamp)) {
+                    events.computeIfAbsent(wayTimestamp, _ -> new BoundaryEvent(version))
+                            .changedInnerWays.add(wayId);
+                }
+            }
+        }
+        return events;
     }
 
     private boolean boundaryChanged(BoundaryVersionData previous, BoundaryVersionData next, double tolerance) {
@@ -1136,40 +1663,36 @@ public class ImportService {
                 || !Objects.equals(previous.code(), next.code())) {
             return true;
         }
-        EncodedGeometry a = GeometryCodec.encode(previous.geometry());
-        EncodedGeometry b = GeometryCodec.encode(next.geometry());
-        return HistorySignificance.geometryChanged(a, b, tolerance);
+        return HistorySignificance.geometryChanged(previous.geometry(), next.geometry(), tolerance);
     }
 
-    private org.locationtech.jts.geom.Geometry buildGeometryFromRelVersion(RelRec rec,
-                                                                           long timestamp,
-                                                                           RocksDB wayVersionDb,
-                                                                           RocksDB nodeVersionDb,
-                                                                           ImportStatistics stats) {
-        Map<Long, List<Coordinate>> outerCoordinates = new HashMap<>();
-        Map<Long, List<Coordinate>> innerCoordinates = new HashMap<>();
-        for (long wayId : rec.outer) {
-            WayVersionRec way = resolveWayAt(wayId, timestamp, wayVersionDb);
-            if (way == null || !way.visible) continue;
-            List<Coordinate> coords = resolveCoordinatesAt(way.nodeIds, timestamp, nodeVersionDb);
-            if (coords != null && coords.size() >= 2) outerCoordinates.put(wayId, coords);
-        }
-        for (long wayId : rec.inner) {
-            WayVersionRec way = resolveWayAt(wayId, timestamp, wayVersionDb);
-            if (way == null || !way.visible) continue;
-            List<Coordinate> coords = resolveCoordinatesAt(way.nodeIds, timestamp, nodeVersionDb);
-            if (coords != null && coords.size() >= 2) innerCoordinates.put(wayId, coords);
-        }
-        List<List<Coordinate>> outerRings = stitchRings(outerCoordinates);
-        List<List<Coordinate>> innerRings = stitchRings(innerCoordinates);
-        return polygonizeRings(outerRings, innerRings, rec.osmId, stats);
+    private boolean sameWayGeometry(WayVersionRec previous, WayVersionRec next) {
+        if (previous == next) return true;
+        if (previous == null || next == null) return false;
+        return previous.visible == next.visible && Arrays.equals(previous.nodeIds, next.nodeIds);
+    }
+
+    private Set<Long> toSet(long[] ids) {
+        Set<Long> result = new HashSet<>(Math.max(16, ids.length * 2));
+        for (long id : ids) result.add(id);
+        return result;
     }
 
     private void storeBoundaryTimeline(long osmId,
                                        List<BoundaryVersionData> timeline,
                                        RocksBatchWriter boundariesWriter,
-                                       RocksDB gridIndexDb) throws Exception {
+                                       RocksDB gridIndexDb,
+                                       ImportStatistics stats) throws Exception {
         if (timeline.isEmpty()) return;
+        byte[] serialized = serializeBoundary(osmId, timeline, true);
+        ArrayList<S2CellId> gridCells = boundaryGridCells(timeline, osmId, stats);
+        if (gridCells != null && !gridCells.isEmpty()) {
+            batchUpdateGridIndex(gridIndexDb, gridCells, osmId);
+        }
+        boundariesWriter.put(s2Helper.longToByteArray(osmId), serialized);
+    }
+
+    private byte[] serializeBoundary(long osmId, List<BoundaryVersionData> timeline, boolean computeMir) {
         BoundaryVersionData last = timeline.getLast();
         FlatBufferBuilder fbb = new FlatBufferBuilder(Math.max(1024, timeline.size() * 2048));
 
@@ -1179,7 +1702,7 @@ public class ImportService {
         }
         int historyVector = Boundary.createHistoryVector(fbb, historyOffsets);
 
-        BoundaryBoxes boxes = boundaryBoxes(last.geometry(), true);
+        BoundaryBoxes boxes = boundaryBoxes(last.geometry(), computeMir);
         int nameOffset = fbb.createString(last.name() != null ? last.name() : "Unknown");
         int codeOffset = fbb.createString(last.code() != null ? last.code() : "");
         EncodedGeometry encoded = GeometryCodec.encode(last.geometry());
@@ -1208,11 +1731,7 @@ public class ImportService {
         Boundary.addHistory(fbb, historyVector);
         int root = Boundary.endBoundary(fbb);
         fbb.finish(root);
-
-        for (BoundaryVersionData version : timeline) {
-            updateBoundaryGrid(version.geometry(), osmId, gridIndexDb);
-        }
-        boundariesWriter.put(s2Helper.longToByteArray(osmId), fbb.sizedByteArray());
+        return fbb.sizedByteArray();
     }
 
     private int serializeBoundaryVersion(FlatBufferBuilder fbb, BoundaryVersionData version) {
@@ -1268,20 +1787,154 @@ public class ImportService {
     }
 
     private void updateBoundaryGrid(org.locationtech.jts.geom.Geometry geometry, long osmId, RocksDB gridIndexDb) throws Exception {
+        ArrayList<S2CellId> covering = gridCells(boundaryGridCovering(geometry, osmId, null));
+        if (covering != null && !covering.isEmpty()) {
+            batchUpdateGridIndex(gridIndexDb, covering, osmId);
+        }
+    }
+
+    /**
+     * The grid index maps cell -> boundary id and is not versioned; the boundary record itself
+     * resolves the active version. Therefore the correct index entry is the union of every
+     * retained historical geometry, not one write per timeline state.
+     */
+    private ArrayList<S2CellId> boundaryGridCells(List<BoundaryVersionData> timeline,
+                                                  long osmId,
+                                                  ImportStatistics stats) {
+        Map<org.locationtech.jts.geom.Geometry, List<S2CellId>> cache = new IdentityHashMap<>();
+        List<S2CellId> allCells = new ArrayList<>();
+        for (BoundaryVersionData version : timeline) {
+            org.locationtech.jts.geom.Geometry geometry = version.geometry();
+            List<S2CellId> part = cache.get(geometry);
+            if (part == null) {
+                part = boundaryGridCovering(geometry, osmId, stats);
+                if (part == null) {
+                    part = List.of();
+                }
+                cache.put(geometry, part);
+            }
+            allCells.addAll(part);
+        }
+        return gridCells(allCells);
+    }
+
+    private ArrayList<S2CellId> gridCells(List<S2CellId> cells) {
+        if (cells == null || cells.isEmpty()) return null;
+        S2CellUnion union = new S2CellUnion();
+        union.initFromCellIds(new ArrayList<>(cells));
+        ArrayList<S2CellId> result = new ArrayList<>();
+        union.denormalize(S2Helper.GRID_LEVEL, 1, result);
+        return result;
+    }
+
+    private List<S2CellId> boundaryGridCovering(org.locationtech.jts.geom.Geometry geometry,
+                                                long osmId,
+                                                ImportStatistics stats) {
+        if (geometry == null || geometry.isEmpty()) {
+            return null;
+        }
+        Envelope envelope = geometry.getEnvelopeInternal();
+        if (!Double.isFinite(envelope.getMinX()) || !Double.isFinite(envelope.getMinY())
+                || !Double.isFinite(envelope.getMaxX()) || !Double.isFinite(envelope.getMaxY())
+                || envelope.getWidth() > 360.001 || envelope.getHeight() > 180.001) {
+            recordBoundaryGridError(osmId, stats, "boundary-grid-invalid-envelope",
+                    "invalid envelope " + envelope);
+            return null;
+        }
+        double area = geometry.getArea();
+        if (!Double.isFinite(area) || area <= 0) {
+            recordBoundaryGridError(osmId, stats, "boundary-grid-invalid-area",
+                    "area=" + area + " envelope=" + envelope);
+            return null;
+        }
+
+        // Prefer a covering of the actual polygon: it keeps the candidate lists at a cell small
+        // (only boundaries that really cover it). If S2 conversion cannot represent the geometry,
+        // fall back to the envelope, which is conservative and can never miss a cell.
         List<S2Polygon> s2Polygons = S2Geometry.toS2Polygons(geometry);
+        if (!s2Polygons.isEmpty()) {
+            List<S2CellId> covering = boundaryGridCovering(s2Polygons, S2Helper.GRID_LEVEL);
+            if (covering != null) return covering;
+
+            int fallbackLevel = Math.min(S2Helper.GRID_LEVEL, 10);
+            covering = boundaryGridCovering(s2Polygons, fallbackLevel);
+            if (covering != null) {
+                return covering;
+            }
+        }
+
+        S2LatLngRect bounds = S2LatLngRect.fromPointPair(
+                S2LatLng.fromDegrees(envelope.getMinY(), envelope.getMinX()),
+                S2LatLng.fromDegrees(envelope.getMaxY(), envelope.getMaxX()));
+        List<S2CellId> covering = boundaryGridCovering(bounds, S2Helper.GRID_LEVEL);
+        if (covering != null) {
+            return covering;
+        }
+
+        int fallbackLevel = Math.min(S2Helper.GRID_LEVEL, 10);
+        covering = boundaryGridCovering(bounds, fallbackLevel);
+        if (covering == null) {
+            recordBoundaryGridError(osmId, stats, "boundary-grid-too-large",
+                    "covering exceeds " + MAX_BOUNDARY_GRID_CELLS + " level-12 cells, area=" + area
+                            + " envelope=" + envelope);
+        }
+        return covering;
+    }
+
+    private List<S2CellId> boundaryGridCovering(S2LatLngRect bounds, int maxLevel) {
         S2RegionCoverer coverer = S2RegionCoverer.builder()
-                .setMinLevel(S2Helper.GRID_LEVEL)
-                .setMaxLevel(S2Helper.GRID_LEVEL)
-                .setMaxCells(Integer.MAX_VALUE)
+                .setMinLevel(0)
+                .setMaxLevel(maxLevel)
+                .setMaxCells(BOUNDARY_GRID_COVERER_MAX_CELLS)
                 .build();
         ArrayList<S2CellId> covering = new ArrayList<>();
-        ArrayList<S2CellId> partList = new ArrayList<>();
-        for (S2Polygon sp : s2Polygons) {
-            partList.clear();
-            coverer.getCovering(sp, partList);
+        coverer.getCovering(bounds, covering);
+
+        long estimatedCells = 0;
+        for (S2CellId cell : covering) {
+            int level = Math.min(cell.level(), S2Helper.GRID_LEVEL);
+            estimatedCells += 1L << (2 * (S2Helper.GRID_LEVEL - level));
+            if (estimatedCells > MAX_BOUNDARY_GRID_CELLS) {
+                return null;
+            }
+        }
+        return covering;
+    }
+
+    private List<S2CellId> boundaryGridCovering(List<S2Polygon> polygons, int maxLevel) {
+        // minLevel=0 lets maxCells bound the coverer's work. The result is expanded back to
+        // GRID_LEVEL afterwards, so a pathological geometry cannot make the coverer allocate
+        // millions of cells before it can be rejected.
+        S2RegionCoverer coverer = S2RegionCoverer.builder()
+                .setMinLevel(0)
+                .setMaxLevel(maxLevel)
+                .setMaxCells(BOUNDARY_GRID_COVERER_MAX_CELLS)
+                .build();
+        List<S2CellId> covering = new ArrayList<>();
+        for (S2Polygon polygon : polygons) {
+            ArrayList<S2CellId> partList = new ArrayList<>();
+            coverer.getCovering(polygon, partList);
+
+            long estimatedCells = 0;
+            for (S2CellId cell : partList) {
+                int level = Math.min(cell.level(), S2Helper.GRID_LEVEL);
+                estimatedCells += 1L << (2 * (S2Helper.GRID_LEVEL - level));
+                if (estimatedCells > MAX_BOUNDARY_GRID_CELLS) {
+                    return null;
+                }
+            }
             covering.addAll(partList);
         }
-        batchUpdateGridIndex(gridIndexDb, covering, osmId);
+        return covering;
+    }
+
+    private void recordBoundaryGridError(long osmId, ImportStatistics stats, String operation, String message) {
+        if (stats != null) {
+            stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY,
+                    osmId, operation, new IllegalStateException(message));
+        } else {
+            System.err.printf("Skipping boundary grid for %d: %s%n", osmId, message);
+        }
     }
 
     private void processBuildingBoundariesHistorical(RocksDB poiIndexDb,
@@ -1361,9 +2014,13 @@ public class ImportService {
                                             RocksDB gridIndexDb,
                                             ImportStatistics stats) {
         AtomicReference<Map<Long, List<PoiData>>> shardBufferRef = new AtomicReference<>(new ConcurrentHashMap<>());
+        Object flushLock = new Object();
         Runnable flushTask = () -> {
             try {
-                Map<Long, List<PoiData>> bufferToFlush = shardBufferRef.getAndSet(new ConcurrentHashMap<>());
+                Map<Long, List<PoiData>> bufferToFlush;
+                synchronized (flushLock) {
+                    bufferToFlush = shardBufferRef.getAndSet(new ConcurrentHashMap<>());
+                }
                 if (!bufferToFlush.isEmpty()) {
                     writeShardBatchAppendOnly(bufferToFlush, appendDb, stats);
                 }
@@ -1372,38 +2029,110 @@ public class ImportService {
             }
         };
 
-        try (PeriodicFlusher _ = PeriodicFlusher.start("history-shard-buffer-flush", 5, 5, flushTask);
-             RocksIterator it = poiIndexDb.newIterator()) {
-            stats.incrementActiveThreads();
-            com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> boundaryCache =
-                    Caffeine.newBuilder().maximumSize(1000).recordStats().build();
-            HierarchyCache hierarchyCache = new HierarchyCache(boundariesDb, gridIndexDb, s2Helper, boundaryCache);
+        // Boundaries are shared across threads: the raw timeline cache is large enough for a
+        // country-wide hierarchy, and the decoded S2 cache is weighted so heavy country polygons
+        // cannot exhaust the heap.
+        com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> boundaryCache =
+                HierarchyCache.newBoundaryCache(10_000);
+        com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<com.google.common.geometry.S2Polygon>> decodedCache =
+                HierarchyCache.newDecodedCache(2_000_000L);
 
+        int numReaders = Math.max(1, config.getImportConfiguration().getThreads());
+        int numChunks = numReaders * 8;
+        int localBufferSize = 250;
+
+        try (PeriodicFlusher _ = PeriodicFlusher.start("history-shard-buffer-flush", 5, 5, flushTask)) {
             long totalRecords = 0;
-            for (it.seekToFirst(); it.isValid(); it.next()) {
-                totalRecords++;
+            try (RocksIterator it = poiIndexDb.newIterator()) {
+                for (it.seekToFirst(); it.isValid(); it.next()) {
+                    totalRecords++;
+                }
             }
             stats.setPoiIndexTotal(totalRecords);
+            numReaders = (int) Math.min(numReaders, Math.max(1, totalRecords));
+            numChunks = (int) Math.min(numChunks, Math.max(1, totalRecords));
 
-            it.seekToFirst();
-            while (it.isValid()) {
-                byte[] key = it.key();
-                byte kind = key[0];
-                long id = bytesToLong(key, 1);
-                stats.incrementPoiIndexRecRead();
-                PoiIndexRec rec = decodePoiIndexRec(it.value());
-                rec.kind = kind;
-                rec.id = id;
-                if (rec.timeline == null || rec.timeline.isEmpty()) {
-                    stats.incrementPoisProcessed(1);
-                    it.next();
-                    continue;
+            long step = Math.max(1, totalRecords / numChunks);
+            List<byte[]> splitKeys = new ArrayList<>();
+            try (RocksIterator it = poiIndexDb.newIterator()) {
+                long i = 0;
+                for (it.seekToFirst(); it.isValid() && splitKeys.size() < numChunks; it.next(), i++) {
+                    if (i % step == 0) splitKeys.add(it.key().clone());
                 }
+            }
+            splitKeys.add(null);
 
+            int chunkCount = Math.max(1, splitKeys.size() - 1);
+            AtomicInteger nextChunk = new AtomicInteger(0);
+            CountDownLatch latch = new CountDownLatch(numReaders);
+            try (ExecutorService executor = createExecutorService(numReaders)) {
+                for (int t = 0; t < numReaders; t++) {
+                    executor.submit(() -> {
+                        stats.incrementActiveThreads();
+                        HierarchyCache hierarchyCache = new HierarchyCache(boundariesDb, gridIndexDb, s2Helper,
+                                boundaryCache, decodedCache);
+                        Map<Long, List<PoiData>> localBuffer = new HashMap<>();
+                        try (RocksIterator it = poiIndexDb.newIterator()) {
+                            int chunk;
+                            while ((chunk = nextChunk.getAndIncrement()) < chunkCount) {
+                                byte[] startKey = splitKeys.get(chunk);
+                                byte[] endKey = (chunk + 1 < splitKeys.size()) ? splitKeys.get(chunk + 1) : null;
+                                processHistoricalPoiChunk(it, startKey, endKey, hierarchyCache,
+                                        localBuffer, localBufferSize, shardBufferRef, flushLock, stats);
+                            }
+                        } catch (Exception e) {
+                            stats.recordError(ImportStatistics.Stage.PROCESSING_POIS_SHARDING, Kind.READ, null,
+                                    "poi-history-reader", e);
+                        } finally {
+                            stats.decrementActiveThreads();
+                            latch.countDown();
+                        }
+                    });
+                }
+                try {
+                    latch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            stats.setPoiIndexRecReadDone();
+            flushTask.run();
+        }
+    }
+
+    private void processHistoricalPoiChunk(RocksIterator it,
+                                           byte[] startKey,
+                                           byte[] endKey,
+                                           HierarchyCache hierarchyCache,
+                                           Map<Long, List<PoiData>> localBuffer,
+                                           int localBufferSize,
+                                           AtomicReference<Map<Long, List<PoiData>>> shardBufferRef,
+                                           Object flushLock,
+                                           ImportStatistics stats) {
+        if (startKey == null) {
+            it.seekToFirst();
+        } else {
+            it.seek(startKey);
+        }
+        int localCount = 0;
+        while (it.isValid()) {
+            byte[] key = it.key();
+            if (endKey != null && Arrays.compareUnsigned(key, endKey) >= 0) {
+                break;
+            }
+            byte kind = key[0];
+            long id = bytesToLong(key, 1);
+            stats.incrementPoiIndexRecRead();
+            PoiIndexRec rec = decodePoiIndexRec(it.value());
+            rec.kind = kind;
+            rec.id = id;
+            if (rec.timeline != null && !rec.timeline.isEmpty()) {
                 List<HistoryEntry> resolvedTimeline = new ArrayList<>(rec.timeline.size());
                 for (HistoryEntry entry : rec.timeline) {
                     List<HierarchyCache.SimpleHierarchyItem> hierarchy =
-                            hierarchyCache.resolve(entry.lon(), entry.lat(), entry.validFrom());
+                            (Float.isFinite(entry.lat()) && Float.isFinite(entry.lon()))
+                                    ? hierarchyCache.resolve(entry.lon(), entry.lat(), entry.validFrom())
+                                    : List.of();
                     resolvedTimeline.add(new HistoryEntry(entry.validFrom(), entry.validTo(), entry.version(),
                             entry.lat(), entry.lon(), entry.type(), entry.subtype(), entry.names(),
                             entry.address(), toHistoryHierarchy(hierarchy), entry.boundary()));
@@ -1418,23 +2147,33 @@ public class ImportService {
                         shardIds.add(s2Helper.getShardId(entry.lat(), entry.lon()));
                     }
                 }
-                if (shardIds.isEmpty()) {
-                    stats.incrementPoisProcessed(1);
-                    it.next();
-                    continue;
+                if (!shardIds.isEmpty()) {
+                    for (long shardId : shardIds) {
+                        localBuffer.computeIfAbsent(shardId, _ -> new ArrayList<>()).add(data);
+                    }
+                    localCount++;
                 }
-                Map<Long, List<PoiData>> buffer = shardBufferRef.get();
-                for (long shardId : shardIds) {
-                    buffer.computeIfAbsent(shardId, _ -> new CopyOnWriteArrayList<>()).add(data);
-                }
-                stats.incrementPoisProcessed(1);
-                it.next();
             }
-            stats.setPoiIndexRecReadDone();
-            flushTask.run();
-        } finally {
-            stats.decrementActiveThreads();
+            stats.incrementPoisProcessed(1);
+            if (localCount >= localBufferSize) {
+                mergeShardBuffer(localBuffer, shardBufferRef, flushLock);
+                localCount = 0;
+            }
+            it.next();
         }
+        mergeShardBuffer(localBuffer, shardBufferRef, flushLock);
+    }
+
+    private static void mergeShardBuffer(Map<Long, List<PoiData>> localBuffer,
+                                         AtomicReference<Map<Long, List<PoiData>>> shardBufferRef,
+                                         Object flushLock) {
+        if (localBuffer.isEmpty()) return;
+        synchronized (flushLock) {
+            Map<Long, List<PoiData>> current = shardBufferRef.get();
+            localBuffer.forEach((shardId, pois) ->
+                    current.computeIfAbsent(shardId, _ -> new ArrayList<>()).addAll(pois));
+        }
+        localBuffer.clear();
     }
 
     private void writeMetadataFile(List<Path> pbfFiles, Path dataDirectory) throws IOException {
@@ -1608,8 +2347,13 @@ public class ImportService {
             CountDownLatch latch = new CountDownLatch(numReaders);
 
             try (ExecutorService executor = createExecutorService(numReaders); ReadOptions ro = new ReadOptions().setReadaheadSize(8 * 1024 * 1024)) {
-                com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> globalBoundaryCache = Caffeine.newBuilder().maximumSize(1000).recordStats().build();
-                ThreadLocal<HierarchyCache> hierarchyCacheThreadLocal = ThreadLocal.withInitial(() -> new HierarchyCache(boundariesDb, gridIndexDb, s2Helper, globalBoundaryCache));
+                com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> globalBoundaryCache =
+                        HierarchyCache.newBoundaryCache(10_000);
+                com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<com.google.common.geometry.S2Polygon>> globalDecodedCache =
+                        HierarchyCache.newDecodedCache(2_000_000L);
+                ThreadLocal<HierarchyCache> hierarchyCacheThreadLocal = ThreadLocal.withInitial(() ->
+                        new HierarchyCache(boundariesDb, gridIndexDb, s2Helper,
+                                globalBoundaryCache, globalDecodedCache));
 
                 stats.setCurrentPhase(6, "1.5: Preparing POI Sharding");
                 long total = 0;
@@ -1971,11 +2715,15 @@ public class ImportService {
                             if (geometry == null || geometry.isEmpty() || !geometry.isValid()) return null;
 
                             org.locationtech.jts.geom.Geometry simplified = geometrySimplificationService.simplifyByAdminLevel(geometry, rec.level);
-
-                            if (simplified == null || simplified.isEmpty() || !simplified.isValid()) {
+                            if (simplified == null || simplified.isEmpty()) {
+                                simplified = geometry;
+                            }
+                            try {
+                                simplified = org.locationtech.jts.geom.util.GeometryFixer.fix(simplified);
+                            } catch (Exception e) {
                                 try {
-                                    simplified = simplified != null ? simplified.buffer(0) : null;
-                                } catch (Exception e) {
+                                    simplified = simplified.buffer(0);
+                                } catch (Exception ignored) {
                                     simplified = geometry;
                                 }
                             }
@@ -2876,49 +3624,142 @@ public class ImportService {
                                                                 List<List<Coordinate>> innerRings,
                                                                 long osmId,
                                                                 ImportStatistics stats) {
-        if (outerRings.isEmpty()) return null;
+        List<Polygon> shells = ringsToPolygons(outerRings, osmId, stats, "outer");
+        if (shells.isEmpty()) return null;
 
-        Polygonizer polygonizer = new Polygonizer();
-        for (List<Coordinate> outerRing : outerRings) {
-            try {
-                polygonizer.add(GEOMETRY_FACTORY.createLinearRing(outerRing.toArray(new Coordinate[0])));
-            } catch (Exception e) {
-                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, osmId, "createLinearRing-outer", e);
-            }
-        }
-        for (List<Coordinate> innerRing : innerRings) {
-            try {
-                polygonizer.add(GEOMETRY_FACTORY.createLinearRing(innerRing.toArray(new Coordinate[0])));
-            } catch (Exception e) {
-                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.READ, osmId, "buildConnectedRings-inner", e);
-            }
-        }
-
-        @SuppressWarnings("unchecked")
-        Collection<Polygon> polygons = polygonizer.getPolygons();
-        List<Polygon> validPolygons = new ArrayList<>();
-        for (Polygon p : polygons) {
-            if (p.isValid()) {
-                validPolygons.add(p);
-            } else {
-                try {
-                    org.locationtech.jts.geom.Geometry repaired = p.buffer(0);
-                    if (repaired != null && repaired.isValid() && !repaired.isEmpty()) {
-                        for (int i = 0; i < repaired.getNumGeometries(); i++) {
-                            org.locationtech.jts.geom.Geometry part = repaired.getGeometryN(i);
-                            if (part instanceof Polygon polygon && polygon.isValid()) {
-                                validPolygons.add(polygon);
-                            }
-                        }
-                    }
-                } catch (Exception repairEx) {
-                    stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES, Kind.GEOMETRY, osmId, "repair-polygon", repairEx);
+        List<Polygon> holes = ringsToPolygons(innerRings, osmId, stats, "inner");
+        List<Polygon> result = new ArrayList<>(shells.size());
+        for (Polygon shell : shells) {
+            List<LinearRing> assignedHoles = new ArrayList<>();
+            for (Polygon hole : holes) {
+                LinearRing ring = (LinearRing) hole.getExteriorRing();
+                if (ring.getNumPoints() < 4) continue;
+                Coordinate probe = ring.getCoordinateN(0);
+                if (shell.getEnvelopeInternal().contains(probe)
+                        && shell.contains(GEOMETRY_FACTORY.createPoint(probe))) {
+                    assignedHoles.add(ring);
                 }
             }
+            Polygon polygon = shell;
+            if (!assignedHoles.isEmpty()) {
+                polygon = GEOMETRY_FACTORY.createPolygon(
+                        (LinearRing) shell.getExteriorRing(),
+                        assignedHoles.toArray(new LinearRing[0]));
+            }
+            if (!polygon.isValid()) {
+                try {
+                    org.locationtech.jts.geom.Geometry repaired = polygon.buffer(0);
+                    org.locationtech.jts.geom.Geometry polygonal = polygonalPart(repaired);
+                    if (polygonal != null && !polygonal.isEmpty()) {
+                        for (int i = 0; i < polygonal.getNumGeometries(); i++) {
+                            org.locationtech.jts.geom.Geometry part = polygonal.getGeometryN(i);
+                            if (part instanceof Polygon p && p.isValid()) {
+                                result.add(p);
+                            }
+                        }
+                        continue;
+                    }
+                } catch (Exception e) {
+                    stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES,
+                            Kind.GEOMETRY, osmId, "repair-polygon", e);
+                }
+            }
+            result.add(polygon);
         }
+        if (result.isEmpty()) return null;
 
-        if (validPolygons.isEmpty()) return null;
-        return validPolygons.size() == 1 ? validPolygons.getFirst() : GEOMETRY_FACTORY.createMultiPolygon(validPolygons.toArray(new Polygon[0]));
+        org.locationtech.jts.geom.Geometry combined = result.size() == 1
+                ? result.getFirst()
+                : GEOMETRY_FACTORY.createMultiPolygon(result.toArray(new Polygon[0]));
+        if (!combined.isValid()) {
+            try {
+                combined = combined.buffer(0);
+            } catch (Exception e) {
+                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES,
+                        Kind.GEOMETRY, osmId, "repair-multipolygon", e);
+                return null;
+            }
+        }
+        return combined == null || combined.isEmpty() ? null : combined;
+    }
+
+    private List<Polygon> ringsToPolygons(List<List<Coordinate>> rings,
+                                          long osmId,
+                                          ImportStatistics stats,
+                                          String role) {
+        List<Polygon> polygons = new ArrayList<>();
+        for (List<Coordinate> ring : rings) {
+            try {
+                LinearRing linearRing = GEOMETRY_FACTORY.createLinearRing(ring.toArray(new Coordinate[0]));
+                Polygon polygon = GEOMETRY_FACTORY.createPolygon(linearRing);
+                org.locationtech.jts.geom.Geometry repaired;
+                try {
+                    // JTS can consider a ring valid while GEOS-style consumers reject the
+                    // self-intersection. GeometryFixer nodes and repairs it unconditionally.
+                    repaired = org.locationtech.jts.geom.util.GeometryFixer.fix(polygon);
+                } catch (Exception fixFailure) {
+                    repaired = polygon.buffer(0);
+                }
+                if (repaired != null && !repaired.isEmpty()) {
+                    for (int i = 0; i < repaired.getNumGeometries(); i++) {
+                        org.locationtech.jts.geom.Geometry part = repaired.getGeometryN(i);
+                        if (part instanceof Polygon repairedPolygon && repairedPolygon.isValid()
+                                && !repairedPolygon.isEmpty()) {
+                            polygons.add(repairedPolygon);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                stats.recordError(ImportStatistics.Stage.PROCESSING_ADMIN_BOUNDARIES,
+                        Kind.GEOMETRY, osmId, "createLinearRing-" + role, e);
+            }
+        }
+        return polygons;
+    }
+
+    private org.locationtech.jts.geom.Geometry unionPolygons(List<Polygon> polygons) {
+        if (polygons.size() == 1) {
+            return polygons.getFirst();
+        }
+        org.locationtech.jts.geom.Geometry multi = GEOMETRY_FACTORY.createMultiPolygon(
+                polygons.toArray(new Polygon[0]));
+        try {
+            org.locationtech.jts.geom.Geometry union = UnaryUnionOp.union(multi);
+            org.locationtech.jts.geom.Geometry polygonal = polygonalPart(union);
+            return polygonal != null && !polygonal.isEmpty() ? polygonal : multi;
+        } catch (Exception ignored) {
+            return multi;
+        }
+    }
+
+    private org.locationtech.jts.geom.Geometry polygonalPart(org.locationtech.jts.geom.Geometry geometry) {
+        if (geometry == null || geometry.isEmpty()) {
+            return geometry;
+        }
+        if (geometry instanceof Polygon || geometry instanceof MultiPolygon) {
+            return geometry;
+        }
+        List<Polygon> polygons = new ArrayList<>();
+        collectPolygons(geometry, polygons);
+        if (polygons.isEmpty()) {
+            return null;
+        }
+        return polygons.size() == 1
+                ? polygons.getFirst()
+                : GEOMETRY_FACTORY.createMultiPolygon(polygons.toArray(new Polygon[0]));
+    }
+
+    private void collectPolygons(org.locationtech.jts.geom.Geometry geometry, List<Polygon> target) {
+        for (int i = 0; i < geometry.getNumGeometries(); i++) {
+            org.locationtech.jts.geom.Geometry part = geometry.getGeometryN(i);
+            if (part instanceof Polygon polygon) {
+                if (!polygon.isEmpty()) {
+                    target.add(polygon);
+                }
+            } else if (part instanceof GeometryCollection) {
+                collectPolygons(part, target);
+            }
+        }
     }
 
     private List<Long> toList(long[] arr) {
@@ -3067,57 +3908,116 @@ public class ImportService {
 
     private List<List<Coordinate>> stitchRings(Map<Long, List<Coordinate>> wayCoordinates) {
         if (wayCoordinates.isEmpty()) return Collections.emptyList();
+
+        // Endpoint lookup keeps the common case O(ways) instead of scanning every remaining way
+        // for every segment. The fallback scan below preserves the antimeridian/near-match
+        // behaviour of the original implementation.
+        Map<EndpointKey, List<Long>> byStart = new HashMap<>();
+        Map<EndpointKey, List<Long>> byEnd = new HashMap<>();
+        for (Map.Entry<Long, List<Coordinate>> entry : wayCoordinates.entrySet()) {
+            List<Coordinate> way = entry.getValue();
+            if (way.size() < 2) continue;
+            byStart.computeIfAbsent(EndpointKey.of(way.getFirst()), _ -> new ArrayList<>()).add(entry.getKey());
+            byEnd.computeIfAbsent(EndpointKey.of(way.getLast()), _ -> new ArrayList<>()).add(entry.getKey());
+        }
+
         List<List<Coordinate>> rings = new ArrayList<>();
         Set<Long> usedWays = new HashSet<>();
+        Iterator<Long> order = wayCoordinates.keySet().iterator();
         while (usedWays.size() < wayCoordinates.size()) {
-            Long startWayId = wayCoordinates.keySet().stream().filter(id -> !usedWays.contains(id)).findFirst().orElse(null);
+            Long startWayId = null;
+            while (order.hasNext()) {
+                Long candidate = order.next();
+                if (!usedWays.contains(candidate)) {
+                    startWayId = candidate;
+                    break;
+                }
+            }
             if (startWayId == null) break;
+
             List<Coordinate> ring = new ArrayList<>(wayCoordinates.get(startWayId));
             usedWays.add(startWayId);
             boolean found;
             do {
                 found = false;
                 Coordinate ringEnd = ring.getLast();
-                for (var entry : wayCoordinates.entrySet()) {
-                    if (usedWays.contains(entry.getKey())) continue;
-                    List<Coordinate> nextWay = entry.getValue();
-                    Coordinate nextStart = nextWay.getFirst(), nextEnd = nextWay.getLast();
-                    if (ringEnd.equals2D(nextStart)) {
-                        ring.addAll(nextWay.subList(1, nextWay.size()));
-                        usedWays.add(entry.getKey());
-                        found = true;
-                        break;
-                    }
-                    if (ringEnd.equals2D(nextEnd)) {
-                        Collections.reverse(nextWay);
-                        ring.addAll(nextWay.subList(1, nextWay.size()));
-                        usedWays.add(entry.getKey());
-                        found = true;
-                        break;
-                    }
+                Long nextWayId = findNextWay(ringEnd, wayCoordinates, usedWays, byStart, byEnd);
+                if (nextWayId == null) break;
+
+                List<Coordinate> nextWay = wayCoordinates.get(nextWayId);
+                Coordinate nextStart = nextWay.getFirst();
+                Coordinate nextEnd = nextWay.getLast();
+                if (ringEnd.equals2D(nextStart)) {
+                    ring.addAll(nextWay.subList(1, nextWay.size()));
+                } else if (ringEnd.equals2D(nextEnd)) {
+                    appendReversed(ring, nextWay);
+                } else {
                     double wrapOffset = antimeridianWrapOffset(ringEnd, nextStart);
                     if (wrapOffset != 0) {
                         addUnwrappedCoords(ring, nextWay, wrapOffset);
-                        usedWays.add(entry.getKey());
-                        found = true;
-                        break;
-                    }
-                    wrapOffset = antimeridianWrapOffset(ringEnd, nextEnd);
-                    if (wrapOffset != 0) {
-                        List<Coordinate> reversed = new ArrayList<>(nextWay);
-                        Collections.reverse(reversed);
-                        addUnwrappedCoords(ring, reversed, wrapOffset);
-                        usedWays.add(entry.getKey());
-                        found = true;
-                        break;
+                    } else {
+                        wrapOffset = antimeridianWrapOffset(ringEnd, nextEnd);
+                        if (wrapOffset != 0) {
+                            addUnwrappedCoordsReversed(ring, nextWay, wrapOffset);
+                        }
                     }
                 }
+                usedWays.add(nextWayId);
+                found = true;
             } while (found);
-            if (ring.size() >= 3 && !ring.getFirst().equals2D(ring.getLast()))
+
+            if (ring.size() >= 3 && !ring.getFirst().equals2D(ring.getLast())) {
                 ring.add(new Coordinate(ring.getFirst()));
+            }
             if (ring.size() >= 4) rings.add(ring);
         }
         return rings;
+    }
+
+    private Long findNextWay(Coordinate ringEnd,
+                             Map<Long, List<Coordinate>> wayCoordinates,
+                             Set<Long> usedWays,
+                             Map<EndpointKey, List<Long>> byStart,
+                             Map<EndpointKey, List<Long>> byEnd) {
+        EndpointKey key = EndpointKey.of(ringEnd);
+        Long next = firstUnused(byStart.get(key), usedWays);
+        if (next != null) return next;
+        next = firstUnused(byEnd.get(key), usedWays);
+        if (next != null) return next;
+
+        // Slow path for antimeridian wrap and near-endpoint matches. It is only reached for
+        // rings that cross the date line or have slightly mismatched coordinates.
+        for (Map.Entry<Long, List<Coordinate>> entry : wayCoordinates.entrySet()) {
+            if (usedWays.contains(entry.getKey())) continue;
+            List<Coordinate> way = entry.getValue();
+            if (ringEnd.equals2D(way.getFirst()) || ringEnd.equals2D(way.getLast())
+                    || antimeridianWrapOffset(ringEnd, way.getFirst()) != 0
+                    || antimeridianWrapOffset(ringEnd, way.getLast()) != 0) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    private Long firstUnused(List<Long> ids, Set<Long> usedWays) {
+        if (ids == null) return null;
+        for (Long id : ids) {
+            if (!usedWays.contains(id)) return id;
+        }
+        return null;
+    }
+
+    private void appendReversed(List<Coordinate> ring, List<Coordinate> way) {
+        for (int i = way.size() - 2; i >= 0; i--) {
+            ring.add(way.get(i));
+        }
+    }
+
+    private void addUnwrappedCoordsReversed(List<Coordinate> ring, List<Coordinate> way, double offset) {
+        for (int i = way.size() - 2; i >= 0; i--) {
+            Coordinate c = way.get(i);
+            ring.add(new Coordinate(c.x + offset, c.y));
+        }
     }
 
     static double antimeridianWrapOffset(Coordinate a, Coordinate b) {
@@ -3188,21 +4088,10 @@ public class ImportService {
         int root = Boundary.endBoundary(fbb);
         fbb.finish(root);
 
-        List<S2Polygon> s2Polygons = S2Geometry.toS2Polygons(geometry);
-        S2RegionCoverer coverer = S2RegionCoverer.builder()
-                .setMinLevel(S2Helper.GRID_LEVEL)
-                .setMaxLevel(S2Helper.GRID_LEVEL)
-                .setMaxCells(Integer.MAX_VALUE)
-                .build();
-        ArrayList<S2CellId> covering = new ArrayList<>();
-        ArrayList<S2CellId> partList = new ArrayList<>();
-        for (S2Polygon sp : s2Polygons) {
-            partList.clear();
-            coverer.getCovering(sp, partList);
-            covering.addAll(partList);
+        ArrayList<S2CellId> covering = gridCells(boundaryGridCovering(geometry, osmId, null));
+        if (covering != null && !covering.isEmpty()) {
+            batchUpdateGridIndex(gridsIndexDb, covering, osmId);
         }
-
-        batchUpdateGridIndex(gridsIndexDb, covering, osmId);
 
         boundariesWriter.put(s2Helper.longToByteArray(osmId), fbb.sizedByteArray());
     }
@@ -3466,6 +4355,318 @@ public class ImportService {
                                  double mirMaxX, double mirMaxY, boolean hasMir) {
     }
 
+    private record EndpointKey(double lon, double lat) {
+        static EndpointKey of(Coordinate coordinate) {
+            return new EndpointKey(coordinate.x == 0.0 ? 0.0 : coordinate.x,
+                    coordinate.y == 0.0 ? 0.0 : coordinate.y);
+        }
+    }
+
+    private record WayCoordinateKey(long wayId, long timestamp) {
+    }
+
+    private static final class BoundaryWayVersions {
+        private final List<WayVersionRec> versions;
+
+        private BoundaryWayVersions(List<WayVersionRec> versions) {
+            this.versions = versions;
+        }
+
+        private WayVersionRec at(long timestamp) {
+            int low = 0;
+            int high = versions.size() - 1;
+            WayVersionRec selected = null;
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                WayVersionRec candidate = versions.get(mid);
+                if (candidate.timestamp <= timestamp) {
+                    selected = candidate;
+                    low = mid + 1;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return selected;
+        }
+    }
+
+    private static final class BoundaryEvent {
+        private RelVersionRec relationVersion;
+        private final Set<Long> changedOuterWays = new HashSet<>();
+        private final Set<Long> changedInnerWays = new HashSet<>();
+
+        private BoundaryEvent(RelVersionRec relationVersion) {
+            this.relationVersion = relationVersion;
+        }
+    }
+
+    private final class BoundaryBuildContext {
+        private final long osmId;
+        private final RocksDB nodeVersionDb;
+        private final RocksDB wayVersionDb;
+        private final ImportStatistics stats;
+        private final Map<Long, BoundaryWayVersions> ways = new HashMap<>();
+        private final Map<WayCoordinateKey, List<Coordinate>> coordinates = new HashMap<>();
+
+        private BoundaryBuildContext(long osmId, RocksDB nodeVersionDb, RocksDB wayVersionDb,
+                                     ImportStatistics stats) {
+            this.osmId = osmId;
+            this.nodeVersionDb = nodeVersionDb;
+            this.wayVersionDb = wayVersionDb;
+            this.stats = stats;
+        }
+
+        private void ensureWays(RelRec rec) {
+            for (long wayId : rec.outer) {
+                ways.computeIfAbsent(wayId, this::loadWayVersions);
+            }
+            for (long wayId : rec.inner) {
+                ways.computeIfAbsent(wayId, this::loadWayVersions);
+            }
+        }
+
+        private BoundaryWayVersions loadWayVersions(long wayId) {
+            byte[] start = new byte[16];
+            ByteBuffer.wrap(start).putLong(wayId).putLong(0L);
+            List<WayVersionRec> versions = new ArrayList<>();
+            try {
+                RocksIterator it = threadIterator(historicalWayTimelineIterator, wayVersionDb);
+                it.seek(start);
+                while (it.isValid()) {
+                    byte[] key = it.key();
+                    ByteBuffer buffer = ByteBuffer.wrap(key);
+                    long id = buffer.getLong(0);
+                    if (id != wayId) break;
+                    versions.add(decodeWayVersionRec(it.value(), wayId, buffer.getLong(8)));
+                    it.next();
+                }
+            } catch (Exception ignored) {
+            }
+            return new BoundaryWayVersions(versions);
+        }
+
+        private WayVersionRec wayAt(long wayId, long timestamp) {
+            BoundaryWayVersions versions = ways.get(wayId);
+            return versions == null ? null : versions.at(timestamp);
+        }
+
+        private List<Long> geometryChangeTimestamps(long wayId, long fromExclusive, long toExclusive) {
+            if (toExclusive <= fromExclusive) return List.of();
+            BoundaryWayVersions wayVersions = ways.get(wayId);
+            if (wayVersions == null) return List.of();
+            List<Long> result = new ArrayList<>();
+            WayVersionRec previous = null;
+            for (WayVersionRec current : wayVersions.versions) {
+                boolean changed = previous == null || !sameWayGeometry(previous, current);
+                if (changed && current.timestamp > fromExclusive && current.timestamp < toExclusive) {
+                    result.add(current.timestamp);
+                }
+                previous = current;
+            }
+            return result;
+        }
+
+        private List<Coordinate> coordinates(WayVersionRec way, long timestamp) {
+            WayCoordinateKey key = new WayCoordinateKey(way.wayId, timestamp);
+            if (coordinates.containsKey(key)) {
+                return coordinates.get(key);
+            }
+            List<Coordinate> resolved = resolveCoordinatesAt(way.nodeIds, timestamp, nodeVersionDb);
+            coordinates.put(key, resolved);
+            return resolved;
+        }
+
+        private void clearCoordinateCache() {
+            coordinates.clear();
+        }
+    }
+
+    private final class BoundaryGeometryState {
+        private RelRec relationVersion;
+        private final Map<Long, WayVersionRec> outerVersions = new HashMap<>();
+        private final Map<Long, WayVersionRec> innerVersions = new HashMap<>();
+        private final Map<Long, List<Coordinate>> outerCoordinates = new HashMap<>();
+        private final Map<Long, List<Coordinate>> innerCoordinates = new HashMap<>();
+        // Latest resolved coordinate per node id for this relation. Shared ring endpoints are
+        // read from here during reconciliation, avoiding two database lookups per way per state.
+        private final Map<Long, Coordinate> nodeCoordinates = new HashMap<>();
+        private org.locationtech.jts.geom.Geometry geometry;
+
+        private void clear() {
+            relationVersion = null;
+            outerVersions.clear();
+            innerVersions.clear();
+            outerCoordinates.clear();
+            innerCoordinates.clear();
+            nodeCoordinates.clear();
+            geometry = null;
+        }
+
+        private boolean applyRelationVersion(RelVersionRec version, long timestamp,
+                                             BoundaryBuildContext context) {
+            RelRec next = version.rec;
+            boolean dirty = false;
+            if (relationVersion != null) {
+                Set<Long> nextOuter = toSet(next.outer);
+                Set<Long> nextInner = toSet(next.inner);
+                dirty |= outerVersions.keySet().retainAll(nextOuter);
+                dirty |= innerVersions.keySet().retainAll(nextInner);
+                // Coordinates and versions must be pruned together, otherwise removed members keep
+                // contributing stale rings to the geometry.
+                dirty |= outerCoordinates.keySet().retainAll(nextOuter);
+                dirty |= innerCoordinates.keySet().retainAll(nextInner);
+            }
+            dirty |= syncWays(outerVersions, outerCoordinates, next.outer, timestamp, context);
+            dirty |= syncWays(innerVersions, innerCoordinates, next.inner, timestamp, context);
+            relationVersion = next;
+            return dirty;
+        }
+
+        private boolean applyWayChanges(Set<Long> wayIds, long timestamp,
+                                        BoundaryBuildContext context, boolean outer) {
+            if (wayIds.isEmpty()) return false;
+            Map<Long, WayVersionRec> versions = outer ? outerVersions : innerVersions;
+            Map<Long, List<Coordinate>> coordinates = outer ? outerCoordinates : innerCoordinates;
+            boolean dirty = false;
+            for (long wayId : wayIds) {
+                WayVersionRec active = context.wayAt(wayId, timestamp);
+                if (active == null || !active.visible || active.nodeIds == null) {
+                    if (versions.remove(wayId) != null) {
+                        coordinates.remove(wayId);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                List<Coordinate> resolved = context.coordinates(active, timestamp);
+                if (resolved == null || resolved.size() < 2) {
+                    if (versions.remove(wayId) != null) {
+                        coordinates.remove(wayId);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                versions.put(wayId, active);
+                coordinates.put(wayId, resolved);
+                rememberNodeCoordinates(active, resolved);
+                dirty = true;
+            }
+            return dirty;
+        }
+
+        private boolean syncWays(Map<Long, WayVersionRec> versions,
+                                 Map<Long, List<Coordinate>> coordinates,
+                                 long[] wayIds,
+                                 long timestamp,
+                                 BoundaryBuildContext context) {
+            boolean dirty = false;
+            for (long wayId : wayIds) {
+                WayVersionRec active = context.wayAt(wayId, timestamp);
+                WayVersionRec previous = versions.get(wayId);
+                if (active == null || !active.visible || active.nodeIds == null) {
+                    if (previous != null) {
+                        versions.remove(wayId);
+                        coordinates.remove(wayId);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                if (previous != null && sameWayGeometry(previous, active)) {
+                    versions.put(wayId, active);
+                    continue;
+                }
+                List<Coordinate> resolved = context.coordinates(active, timestamp);
+                if (resolved == null || resolved.size() < 2) {
+                    if (previous != null) {
+                        versions.remove(wayId);
+                        coordinates.remove(wayId);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                versions.put(wayId, active);
+                coordinates.put(wayId, resolved);
+                rememberNodeCoordinates(active, resolved);
+                dirty = true;
+            }
+            return dirty;
+        }
+
+        private void rememberNodeCoordinates(WayVersionRec way, List<Coordinate> coordinates) {
+            if (way.nodeIds == null || coordinates == null
+                    || coordinates.size() != way.nodeIds.length) {
+                return;
+            }
+            for (int i = 0; i < way.nodeIds.length; i++) {
+                nodeCoordinates.put(way.nodeIds[i], coordinates.get(i));
+            }
+        }
+
+        private org.locationtech.jts.geom.Geometry buildGeometry(BoundaryBuildContext context, long timestamp) {
+            reconcileEndpoints(context, timestamp);
+            List<List<Coordinate>> outerRings = stitchRings(outerCoordinates);
+            List<List<Coordinate>> innerRings = stitchRings(innerCoordinates);
+            return polygonizeRings(outerRings, innerRings, context.osmId, context.stats);
+        }
+
+        /**
+         * Incremental way updates resolve coordinates at each way's own event timestamp. When a
+         * node moves without a way version changing, adjacent ways keep an older coordinate for
+         * the shared node, so the ring cannot close and the boundary is stored as fragments.
+         *
+         * <p>Endpoints are re-resolved at the state timestamp here. Ways sharing a node then get
+         * exactly the same coordinate, which is what the ring stitcher requires.</p>
+         */
+        private void reconcileEndpoints(BoundaryBuildContext context, long timestamp) {
+            Map<Long, Coordinate> cache = new HashMap<>();
+            reconcileEndpoints(outerVersions, outerCoordinates, context, timestamp, cache);
+            reconcileEndpoints(innerVersions, innerCoordinates, context, timestamp, cache);
+        }
+
+        private void reconcileEndpoints(Map<Long, WayVersionRec> versions,
+                                        Map<Long, List<Coordinate>> coordinates,
+                                        BoundaryBuildContext context,
+                                        long timestamp,
+                                        Map<Long, Coordinate> cache) {
+            for (Map.Entry<Long, List<Coordinate>> entry : coordinates.entrySet()) {
+                List<Coordinate> coords = entry.getValue();
+                WayVersionRec way = versions.get(entry.getKey());
+                if (coords == null || coords.size() < 2 || way == null
+                        || way.nodeIds == null || way.nodeIds.length < 2) {
+                    continue;
+                }
+                Coordinate first = nodeCoordinateAt(way.nodeIds[0], timestamp, context, cache);
+                if (first != null) {
+                    coords.set(0, first);
+                }
+                Coordinate last = nodeCoordinateAt(way.nodeIds[way.nodeIds.length - 1],
+                        timestamp, context, cache);
+                if (last != null) {
+                    coords.set(coords.size() - 1, last);
+                }
+            }
+        }
+
+        private Coordinate nodeCoordinateAt(long nodeId, long timestamp,
+                                            BoundaryBuildContext context,
+                                            Map<Long, Coordinate> cache) {
+            Coordinate known = nodeCoordinates.get(nodeId);
+            if (known != null) {
+                return known;
+            }
+            if (cache.containsKey(nodeId)) {
+                return cache.get(nodeId);
+            }
+            NodeVersionRec node = resolveNodeAt(nodeId, timestamp, context.nodeVersionDb);
+            Coordinate coordinate = (node != null && node.visible)
+                    ? new Coordinate(node.lon, node.lat) : null;
+            if (coordinate != null) {
+                nodeCoordinates.put(nodeId, coordinate);
+            }
+            cache.put(nodeId, coordinate);
+            return coordinate;
+        }
+    }
+
     private record BuildingData(long id, String name, String code, EncodedGeometry geometry, long shardId,
                                 List<HistoryEntry> timeline, Set<Long> shardIds) {
         BuildingData(long id, String name, String code, EncodedGeometry geometry, long shardId) {
@@ -3494,6 +4695,7 @@ public class ImportService {
     }
 
     private static class WayVersionRec {
+        long wayId;
         long timestamp;
         int version;
         boolean visible;
@@ -3697,6 +4899,8 @@ public class ImportService {
         String code;
         long[] outer;
         long[] inner;
+        long[] outerRelations;
+        long[] innerRelations;
     }
 
     private PoiIndexRec buildPoiIndexRecFromEntity(OsmEntity e) {
@@ -3758,12 +4962,20 @@ public class ImportService {
     private RelRec buildRelRec(OsmRelation r) {
         List<Long> outer = new ArrayList<>();
         List<Long> inner = new ArrayList<>();
+        List<Long> outerRelations = new ArrayList<>();
+        List<Long> innerRelations = new ArrayList<>();
         for (int i = 0; i < r.getNumberOfMembers(); i++) {
             OsmRelationMember m = r.getMember(i);
             if (m.getType() == EntityType.Way) {
                 String role = m.getRole();
                 if ("outer".equals(role) || role == null || role.isEmpty()) outer.add(m.getId());
                 else if ("inner".equals(role)) inner.add(m.getId());
+            } else if (m.getType() == EntityType.Relation) {
+                // Enclaves are frequently modelled as inner relation members (e.g. Berlin inside
+                // Brandenburg), not as inner ways. They are subtracted after all boundaries exist.
+                String role = m.getRole();
+                if ("inner".equals(role)) innerRelations.add(m.getId());
+                else outerRelations.add(m.getId());
             }
         }
         int level = 10;
@@ -3793,6 +5005,8 @@ public class ImportService {
         rec.code = code;
         rec.outer = outer.stream().mapToLong(x -> x).toArray();
         rec.inner = inner.stream().mapToLong(x -> x).toArray();
+        rec.outerRelations = outerRelations.stream().mapToLong(x -> x).toArray();
+        rec.innerRelations = innerRelations.stream().mapToLong(x -> x).toArray();
         return rec;
     }
 
@@ -4041,7 +5255,9 @@ public class ImportService {
                 + 4 + nameB.length
                 + 4 + codeB.length
                 + 4 + 8 * (r.outer != null ? r.outer.length : 0)
-                + 4 + 8 * (r.inner != null ? r.inner.length : 0);
+                + 4 + 8 * (r.inner != null ? r.inner.length : 0)
+                + 4 + 8 * (r.outerRelations != null ? r.outerRelations.length : 0)
+                + 4 + 8 * (r.innerRelations != null ? r.innerRelations.length : 0);
         ByteBuffer bb = ByteBuffer.allocate(cap);
         bb.putInt(r.level);
         putBytes(bb, nameB);
@@ -4050,6 +5266,10 @@ public class ImportService {
         if (r.outer != null) for (long v : r.outer) bb.putLong(v);
         bb.putInt(r.inner != null ? r.inner.length : 0);
         if (r.inner != null) for (long v : r.inner) bb.putLong(v);
+        bb.putInt(r.outerRelations != null ? r.outerRelations.length : 0);
+        if (r.outerRelations != null) for (long v : r.outerRelations) bb.putLong(v);
+        bb.putInt(r.innerRelations != null ? r.innerRelations.length : 0);
+        if (r.innerRelations != null) for (long v : r.innerRelations) bb.putLong(v);
         return bb.array();
     }
 
@@ -4066,6 +5286,17 @@ public class ImportService {
         int ic = bb.getInt();
         r.inner = new long[ic];
         for (int i = 0; i < ic; i++) r.inner[i] = bb.getLong();
+        if (bb.remaining() >= 4) {
+            int orc = bb.getInt();
+            r.outerRelations = new long[orc];
+            for (int i = 0; i < orc; i++) r.outerRelations[i] = bb.getLong();
+            int irc = bb.getInt();
+            r.innerRelations = new long[irc];
+            for (int i = 0; i < irc; i++) r.innerRelations[i] = bb.getLong();
+        } else {
+            r.outerRelations = new long[0];
+            r.innerRelations = new long[0];
+        }
         return r;
     }
 
@@ -4175,9 +5406,10 @@ public class ImportService {
         return bb.array();
     }
 
-    private WayVersionRec decodeWayVersionRec(byte[] b, long timestamp) {
+    private WayVersionRec decodeWayVersionRec(byte[] b, long wayId, long timestamp) {
         ByteBuffer bb = ByteBuffer.wrap(b);
         WayVersionRec rec = new WayVersionRec();
+        rec.wayId = wayId;
         rec.timestamp = timestamp;
         byte flags = bb.get();
         rec.visible = (flags & 1) != 0;

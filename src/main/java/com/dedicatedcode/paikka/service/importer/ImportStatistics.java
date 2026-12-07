@@ -102,6 +102,7 @@ class ImportStatistics {
     private final AtomicLong poiIndexRecRead = new AtomicLong(0);
     private final AtomicLong poiIndexTotal = new AtomicLong(0);
     private final AtomicLong historyVersionsRead = new AtomicLong(0);
+    private final AtomicLong historyVersionsTotal = new AtomicLong(0);
     private final AtomicLong historyGroupsProcessed = new AtomicLong(0);
     private final AtomicLong poiIndexEntriesScanned = new AtomicLong(0);
     private final AtomicBoolean poiIndexRecReadDone = new AtomicBoolean(false);
@@ -112,6 +113,7 @@ class ImportStatistics {
     private final AtomicLong boundaryWaysProcessed = new AtomicLong(0);
     private final AtomicLong boundaryPhaseEntitiesRead = new AtomicLong(0);
     private final AtomicLong buildingsFound = new AtomicLong(0);
+    private final AtomicLong buildingsExpected = new AtomicLong(0);
     private final AtomicLong buildingsProcessed = new AtomicLong(0);
     private final AtomicLong addressNodesFound = new AtomicLong(0);
     private final AtomicLong addressNodesWithBuildingType = new AtomicLong(0);
@@ -223,6 +225,14 @@ class ImportStatistics {
 
     public void incrementHistoryVersionsRead() {
         historyVersionsRead.incrementAndGet();
+    }
+
+    public long getHistoryVersionsTotal() {
+        return historyVersionsTotal.get();
+    }
+
+    public void setHistoryVersionsTotal(long total) {
+        historyVersionsTotal.set(Math.max(0, total));
     }
 
     public long getHistoryGroupsProcessed() {
@@ -356,6 +366,27 @@ class ImportStatistics {
     private String getStepName(int step) {
         String name = stepNames.get(step);
         return name != null && !name.isBlank() ? name : "Step " + step;
+    }
+
+    /**
+     * Finds a phase by name fragments. The modern and historical import paths assign the
+     * same logical phase to different step numbers, so fixed indices misattribute timings.
+     */
+    private long getPhaseDurationMatching(String... fragments) {
+        for (int step = 1; step <= TOTAL_STEPS; step++) {
+            String name = getStepName(step).toLowerCase(Locale.ROOT);
+            boolean matches = true;
+            for (String fragment : fragments) {
+                if (!name.contains(fragment.toLowerCase(Locale.ROOT))) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) {
+                return getPhaseDuration(step);
+            }
+        }
+        return 0L;
     }
 
     private String cleanStepName(String phase) {
@@ -510,6 +541,15 @@ class ImportStatistics {
         return buildingsFound.get();
     }
 
+    /** Number of unique building ways in the grouped POI index (history mode). */
+    public long getBuildingsExpected() {
+        return buildingsExpected.get();
+    }
+
+    public void incrementBuildingsExpected() {
+        buildingsExpected.incrementAndGet();
+    }
+
     public long getBuildingsProcessed() {
         return buildingsProcessed.get();
     }
@@ -619,13 +659,31 @@ class ImportStatistics {
                     sb.append(String.format(" │ \033[37mThreads:\033[0m %d", getActiveThreads()));
 
                 } else if (phase.contains("Grouping historical")) {
-                    long versionsPerSec = phaseSeconds > 0 ? (long) (getHistoryVersionsRead() / phaseSeconds) : 0;
+                    long versionsRead = getHistoryVersionsRead();
+                    long versionsTotal = getHistoryVersionsTotal();
+                    long versionsPerSec = phaseSeconds > 0 ? (long) (versionsRead / phaseSeconds) : 0;
                     long groupsPerSec = phaseSeconds > 0 ? (long) (getHistoryGroupsProcessed() / phaseSeconds) : 0;
                     sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mGrouping Historical Versions\033[0m", formatTime(elapsed)));
-                    sb.append(String.format(" │ \033[32mVersions:\033[0m %s \033[33m(%s/s)\033[0m",
-                                            formatCompactNumber(getHistoryVersionsRead()), formatCompactRate(versionsPerSec)));
+                    if (versionsTotal > 0) {
+                        double percent = Math.clamp(versionsRead * 100.0 / versionsTotal, 0.0, 100.0);
+                        sb.append(String.format(" │ \033[32mVersions:\033[0m %s / %s \033[35m(%.1f%%)\033[0m \033[33m(%s/s)\033[0m",
+                                                formatCompactNumber(versionsRead), formatCompactNumber(versionsTotal),
+                                                percent, formatCompactRate(versionsPerSec)));
+                    } else {
+                        sb.append(String.format(" │ \033[32mVersions:\033[0m %s \033[33m(%s/s)\033[0m",
+                                                formatCompactNumber(versionsRead), formatCompactRate(versionsPerSec)));
+                    }
                     sb.append(String.format(" │ \033[34mGroups:\033[0m %s \033[33m(%s/s)\033[0m",
                                             formatCompactNumber(getHistoryGroupsProcessed()), formatCompactRate(groupsPerSec)));
+                    if (versionsTotal > 0) {
+                        long remaining = Math.max(0, versionsTotal - versionsRead);
+                        if (remaining > 0 && versionsPerSec > 0) {
+                            long etaMs = (long) (remaining / (double) versionsPerSec * 1000.0);
+                            sb.append(String.format(" │ \033[37mETA:\033[0m %s", formatTime(etaMs)));
+                        } else {
+                            sb.append(" │ \033[37mETA:\033[0m \033[32mdone\033[0m");
+                        }
+                    }
                     sb.append(String.format(" │ \033[37mThreads:\033[0m %d", getActiveThreads()));
 
                 } else if (phase.contains("1.3:")) {
@@ -637,7 +695,8 @@ class ImportStatistics {
 
                 } else if (phase.contains("1.4")) {
                     long buildingsPerSec = phaseSeconds > 0 ? (long) (getBuildingsProcessed() / phaseSeconds) : 0;
-                    double percentage = getBuildingsFound() > 0 ? (double) getBuildingsProcessed() / getBuildingsFound() * 100.0 : 0.0;
+                    long expected = getBuildingsExpected() > 0 ? getBuildingsExpected() : getBuildingsFound();
+                    double percentage = expected > 0 ? (double) getBuildingsProcessed() / expected * 100.0 : 0.0;
                     sb.append(String.format("\033[1;36m[%s]\033[0m \033[1mProcessing Building Boundaries\033[0m", formatTime(elapsed)));
                     sb.append(String.format(" │ \033[32mBuildings:\033[0m %s \033[33m(%s/s)\033[0m",
                                             formatCompactNumber(getBuildingsProcessed()), formatCompactRate(buildingsPerSec)));
@@ -725,8 +784,8 @@ class ImportStatistics {
 
         long discoveryMs = getPhaseDuration(1);
         long nodeCacheMs = getPhaseDuration(3);
-        long adminBoundariesMs = getPhaseDuration(4);
-        long buildingBoundariesMs = getPhaseDuration(5);
+        long adminBoundariesMs = getPhaseDurationMatching("administrative", "boundar");
+        long buildingBoundariesMs = getPhaseDurationMatching("building", "boundar");
         long poiShardingMs = getPhaseDuration(7);
 
         System.out.printf("\n\033[1;37m⏱️  Total Import Time:\033[0m \033[1;33m%s\033[0m%n%n", formatTime(getTotalTime()));
@@ -743,6 +802,10 @@ class ImportStatistics {
         printStatRow("Buildings Found", "\033[31m", getBuildingsFound(), discoveryMs);
         printStatRow("Buildings Processed", "\033[31m", getBuildingsProcessed(), buildingBoundariesMs);
         printStatRow("POIs Created", "\033[33m", getPoisProcessed(), poiShardingMs);
+        if (getHistoryVersionsRead() > 0) {
+            printStatRow("History Versions", "\033[32m", getHistoryVersionsRead(), getPhaseDuration(4));
+            printStatRow("History Groups", "\033[34m", getHistoryGroupsProcessed(), getPhaseDuration(4));
+        }
         System.out.println("└─────────────────────┴─────────────────┴───────────────┴─────────────────┘");
 
         long stepTotalMs = 0;
@@ -834,13 +897,21 @@ class ImportStatistics {
 
     private void printStatRow(String label, String color, long count, long durationMs) {
         double seconds = Math.max(1L, durationMs) / 1000.0;
-        long rate = (long) (count / seconds);
+        double rate = count / seconds;
+        String rateText;
+        if (rate >= 1000) {
+            rateText = formatCompactNumber((long) rate);
+        } else if (rate >= 10) {
+            rateText = String.format(Locale.ROOT, "%.0f", rate);
+        } else {
+            rateText = String.format(Locale.ROOT, "%.2f", rate);
+        }
         System.out.printf("│ %s%-19s\033[0m │ %15s │ %13s │ %13s/s │%n",
                           color,
                           label,
                           formatCompactNumber(count),
                           formatTime(durationMs),
-                          formatCompactNumber(rate));
+                          rateText);
     }
 
     private void printTimingRow(String step, String name, long durationMs, long totalTimeMs, int nameWidth) {
@@ -860,7 +931,8 @@ class ImportStatistics {
     private String formatCompactNumber(long n) {
         if (n < 1000) return String.valueOf(n);
         if (n < 1_000_000) return String.format(Locale.ROOT, "%.2fk", n / 1000.0);
-        return String.format(Locale.ROOT, "%.3fM", n / 1_000_000.0);
+        if (n < 1_000_000_000) return String.format(Locale.ROOT, "%.3fM", n / 1_000_000.0);
+        return String.format(Locale.ROOT, "%.3fB", n / 1_000_000_000.0);
     }
 
     private String formatQueueStatus() {
@@ -908,5 +980,17 @@ class ImportStatistics {
     public void printPhaseSummary(String phaseName, long phaseStartTime) {
         long phaseTime = System.currentTimeMillis() - phaseStartTime;
         System.out.printf("\n\u001B[1;32m✓ %s COMPLETED\u001B[0m \u001B[2m(%s)\u001B[0m%n", phaseName, formatTime(phaseTime));
+    }
+
+    public void printHistoryGroupingSummary() {
+        long versions = getHistoryVersionsRead();
+        long groups = getHistoryGroupsProcessed();
+        long elapsedMs = Math.max(1L, System.currentTimeMillis() - getPhaseStartTime());
+        long versionsPerSec = (long) (versions / (elapsedMs / 1000.0));
+        System.out.printf("\n\u001B[1;32m✓ Historical version grouping:\u001B[0m %s versions in %s groups \u001B[2m(%s, %s versions/s)\u001B[0m%n",
+                          formatCompactNumber(versions),
+                          formatCompactNumber(groups),
+                          formatTime(elapsedMs),
+                          formatCompactRate(versionsPerSec));
     }
 }
