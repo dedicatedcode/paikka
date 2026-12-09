@@ -1104,7 +1104,8 @@ public class ImportService {
         // individual relations, largest first, so the expensive ones start early and cannot end
         // up alone in a late id-range while every other worker is idle.
         int requestedThreads = Math.max(1, config.getImportConfiguration().getThreads());
-        int workerCount = Math.min(requestedThreads, 6);
+        int availableProcessors = Runtime.getRuntime().availableProcessors();
+        int workerCount = Math.min(requestedThreads, Math.max(6, availableProcessors - 1));
         List<long[]> tasks = boundaryRelationTasks(relVersionDb);
         if (tasks.isEmpty()) {
             return;
@@ -1438,22 +1439,20 @@ public class ImportService {
 
         Map<Long, BoundaryEvent> events = buildBoundaryEvents(versions, context);
 
-        int latestLevel = latestBoundaryLevel(versions);
-        if (latestLevel <= 6) {
-            // Country/state/region/county geometry is stable at hierarchy scale. Building and
-            // storing thousands of near-identical historical states dominated this phase, so
-            // large units are assembled once from their final state. Municipalities and
-            // districts (level >= 7) keep full per-version history.
-            return buildLatestOnlyBoundaryTimeline(osmId, context, events, latestLevel, stats);
-        }
+        // Event timestamps (validFrom/validTo) are epoch SECONDS, so the checkpoint interval is
+        // already in the same unit.
+        long checkpointInterval = config.getImportConfiguration().getBoundaryHistoryCheckpointIntervalSeconds();
 
         List<BoundaryVersionData> timeline = new ArrayList<>();
         BoundaryVersionData current = null;
         BoundaryGeometryState state = new BoundaryGeometryState();
         double tolerance = config.getImportConfiguration().getHistoryGeometryTolerance();
+        long lastBuiltTimestamp = Long.MIN_VALUE;
+        long lastEventTimestamp = Long.MIN_VALUE;
 
         for (Map.Entry<Long, BoundaryEvent> eventEntry : events.entrySet()) {
             long timestamp = eventEntry.getKey();
+            lastEventTimestamp = timestamp;
             BoundaryEvent event = eventEntry.getValue();
             RelVersionRec version = event.relationVersion;
 
@@ -1474,12 +1473,21 @@ public class ImportService {
             geometryDirty |= state.applyWayChanges(event.changedInnerWays, timestamp, context, false);
 
             if (!geometryDirty && current != null && state.geometry != null) {
+                // Same members/geometry; metadata may still have changed (rename), which is cheap
+                // to detect against the stored geometry.
                 BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
                         version.rec.level, version.rec.name, version.rec.code, state.geometry);
                 if (boundaryChanged(current, next, tolerance)) {
                     timeline.add(current.withValidity(current.validFrom(), timestamp));
                     current = next;
                 }
+            } else if (current != null && state.geometry != null
+                    && timestamp - lastBuiltTimestamp < checkpointInterval
+                    && !metaChanged(current, version.rec)) {
+                // Members changed but we have a recent geometry and no metadata change: coarse
+                // checkpointing. Fold this window into the current state rather than rebuilding
+                // the polygon; the next due build picks up the accumulated member changes.
+                current = current.withValidity(current.validFrom(), timestamp);
             } else {
                 org.locationtech.jts.geom.Geometry geometry = state.buildGeometry(context, timestamp);
                 if (geometry == null || geometry.isEmpty()) {
@@ -1511,6 +1519,7 @@ public class ImportService {
                 }
                 if (geometry == null || geometry.isEmpty()) continue;
                 state.geometry = geometry;
+                lastBuiltTimestamp = timestamp;
 
                 BoundaryVersionData next = new BoundaryVersionData(timestamp, 0L, version.version,
                         version.rec.level, version.rec.name, version.rec.code, geometry);
@@ -1523,6 +1532,29 @@ public class ImportService {
             }
         }
         if (current != null) {
+            // The live (current) geometry must always reflect the newest members, even when the
+            // final way edit fell inside a fold window (annual checkpointing). One rebuild per
+            // boundary at the last event timestamp is negligible; it does not add history states.
+            long lastEventTs = lastEventTimestamp;
+            if (state.relationVersion != null && lastEventTs > lastBuiltTimestamp) {
+                org.locationtech.jts.geom.Geometry live = state.buildGeometry(context, lastEventTs);
+                if (live != null && !live.isEmpty()) {
+                    if (!live.isValid()) {
+                        try {
+                            live = live.buffer(0);
+                        } catch (Exception ignored) {
+                            live = null;
+                        }
+                    }
+                    if (live != null && !live.isEmpty() && live.isValid()) {
+                        live = geometrySimplificationService.simplifyByAdminLevel(live, current.level());
+                    }
+                    if (live != null && !live.isEmpty() && live.isValid()) {
+                        current = new BoundaryVersionData(current.validFrom(), current.validTo(),
+                                current.version(), current.level(), current.name(), current.code(), live);
+                    }
+                }
+            }
             timeline.add(current);
         }
 
@@ -1533,100 +1565,10 @@ public class ImportService {
         return timeline;
     }
 
-    private int latestBoundaryLevel(List<RelVersionRec> versions) {
-        int level = Integer.MAX_VALUE;
-        for (RelVersionRec version : versions) {
-            if (version.visible && version.candidate && version.rec != null) {
-                level = version.rec.level;
-            }
-        }
-        return level;
-    }
-
-    /**
-     * Builds a single state for a large administrative unit from its final members. This avoids
-     * assembling (and indexing) thousands of nearly identical historical states; the hierarchy
-     * resolves these levels from their latest geometry anyway.
-     */
-    private List<BoundaryVersionData> buildLatestOnlyBoundaryTimeline(long osmId,
-                                                                      BoundaryBuildContext context,
-                                                                      Map<Long, BoundaryEvent> events,
-                                                                      int level,
-                                                                      ImportStatistics stats) {
-        BoundaryGeometryState state = new BoundaryGeometryState();
-        long firstTimestamp = -1;
-        long lastTimestamp = -1;
-        RelVersionRec lastVisible = null;
-
-        for (Map.Entry<Long, BoundaryEvent> eventEntry : events.entrySet()) {
-            long timestamp = eventEntry.getKey();
-            BoundaryEvent event = eventEntry.getValue();
-            RelVersionRec version = event.relationVersion;
-            if (!version.visible || !version.candidate || version.rec == null) {
-                state.clear();
-                lastVisible = null;
-                firstTimestamp = -1;
-                continue;
-            }
-            if (firstTimestamp < 0) {
-                firstTimestamp = timestamp;
-            }
-            if (state.relationVersion != version.rec) {
-                state.applyRelationVersion(version, timestamp, context);
-            }
-            state.applyWayChanges(event.changedOuterWays, timestamp, context, true);
-            state.applyWayChanges(event.changedInnerWays, timestamp, context, false);
-            // Only the final state is needed, so historical coordinate lists must not accumulate.
-            context.clearCoordinateCache();
-            lastTimestamp = timestamp;
-            lastVisible = version;
-        }
-
-        if (lastVisible == null || state.relationVersion == null || lastTimestamp < 0) {
-            return List.of();
-        }
-        org.locationtech.jts.geom.Geometry geometry = state.buildGeometry(context, lastTimestamp);
-        geometry = prepareBoundaryGeometry(geometry, level);
-        if (geometry == null) {
-            return List.of();
-        }
-        long validFrom = firstTimestamp >= 0 ? firstTimestamp : lastTimestamp;
-        return List.of(new BoundaryVersionData(validFrom, 0L, lastVisible.version, level,
-                lastVisible.rec.name, lastVisible.rec.code, geometry));
-    }
-
-    private org.locationtech.jts.geom.Geometry prepareBoundaryGeometry(
-            org.locationtech.jts.geom.Geometry geometry, int level) {
-        if (geometry == null || geometry.isEmpty()) {
-            return null;
-        }
-        if (!geometry.isValid()) {
-            try {
-                geometry = geometry.buffer(0);
-            } catch (Exception e) {
-                return null;
-            }
-        }
-        if (geometry == null || geometry.isEmpty()) {
-            return null;
-        }
-        geometry = geometrySimplificationService.simplifyByAdminLevel(geometry, level);
-        if (geometry == null || geometry.isEmpty()) {
-            return null;
-        }
-        // Douglas-Peucker can introduce ring self-intersections that JTS tolerates but GEOS
-        // (and external consumers of the API) reject. These are large static boundaries, so
-        // cleaning once per boundary is cheap.
-        try {
-            geometry = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry);
-        } catch (Exception e) {
-            try {
-                geometry = geometry.buffer(0);
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-        return geometry == null || geometry.isEmpty() ? null : geometry;
+    private static boolean metaChanged(BoundaryVersionData current, RelRec next) {
+        return current.level() != next.level
+                || !java.util.Objects.equals(current.name(), next.name)
+                || !java.util.Objects.equals(current.code(), next.code);
     }
 
     private Map<Long, BoundaryEvent> buildBoundaryEvents(List<RelVersionRec> versions,

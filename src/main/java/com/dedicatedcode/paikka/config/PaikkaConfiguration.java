@@ -111,6 +111,22 @@ public class PaikkaConfiguration {
          */
         private double historyNodeMoveThresholdMeters = 10.0;
 
+        /**
+         * Admin boundaries are rebuilt (expensive geometry) at most this often per boundary.
+         * Boundaries rarely change, so a ~1-year cadence keeps real historical states (renames,
+         * boundary adjustments, deletions) while avoiding per-event polygon builds. Defaults to
+         * one year.
+         */
+        private long boundaryHistoryCheckpointIntervalSeconds = 31_536_000L;
+
+        public long getBoundaryHistoryCheckpointIntervalSeconds() {
+            return boundaryHistoryCheckpointIntervalSeconds;
+        }
+
+        public void setBoundaryHistoryCheckpointIntervalSeconds(long boundaryHistoryCheckpointIntervalSeconds) {
+            this.boundaryHistoryCheckpointIntervalSeconds = Math.max(1, boundaryHistoryCheckpointIntervalSeconds);
+        }
+
         public int getThreads() {
             return threads;
         }

@@ -68,6 +68,8 @@ class ImportServiceHistoryTest {
         PaikkaConfiguration.ImportConfiguration importConfiguration = new PaikkaConfiguration.ImportConfiguration();
         importConfiguration.setThreads(2);
         importConfiguration.setHistoryEnabled(true);
+        // Default boundary history checkpoints (~yearly) keep the fixture's boundary rename,
+        // geometry change and deletion as distinct historical states while folding micro-edits.
         config.setImportConfiguration(importConfiguration);
         PaikkaConfiguration.SimplificationConfiguration simplification = new PaikkaConfiguration.SimplificationConfiguration();
         simplification.setContinentTolerance(0.005);

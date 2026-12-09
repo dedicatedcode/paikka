@@ -66,6 +66,8 @@ class GeocodingControllerHistoryIntegrationTest {
         PaikkaConfiguration.ImportConfiguration importConfiguration = new PaikkaConfiguration.ImportConfiguration();
         importConfiguration.setThreads(2);
         importConfiguration.setHistoryEnabled(true);
+        // Default boundary history checkpoints (~yearly) keep the fixture's boundary geometry
+        // version and timeline as distinct historical states for the geometry/history APIs.
         config.setImportConfiguration(importConfiguration);
         PaikkaConfiguration.SimplificationConfiguration simplification = new PaikkaConfiguration.SimplificationConfiguration();
         simplification.setContinentTolerance(0.005);
