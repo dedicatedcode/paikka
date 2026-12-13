@@ -64,6 +64,10 @@ public final class HistorySignificance {
         if (previousEmpty || currentEmpty) {
             return previousEmpty != currentEmpty;
         }
+        if (previous.format() == current.format()
+                && java.util.Arrays.equals(previous.data(), current.data())) {
+            return false;
+        }
         Geometry a = GeometryCodec.decode(previous.format(), previous.data());
         Geometry b = GeometryCodec.decode(current.format(), current.data());
         if (a == null || b == null) {

@@ -35,7 +35,9 @@ import org.slf4j.LoggerFactory;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class HierarchyCache {
     private static final Logger log = LoggerFactory.getLogger(HierarchyCache.class);
@@ -54,14 +56,18 @@ public class HierarchyCache {
     private final Cache<BoundaryVersionKey, List<S2Polygon>> decodedCache;
 
     private long lastS2CellId = -1;
-    private long lastEpochSecond = Long.MIN_VALUE;
+    private long lastValidFrom = Long.MAX_VALUE;
+    private long lastValidTo = Long.MIN_VALUE;
     private List<SimpleHierarchyItem> lastHierarchy;
     private boolean lastCellFullyContained = false;
 
-    public HierarchyCache(RocksDB boundariesDb, RocksDB gridIndexDb, S2Helper s2Helper, Cache<Long, CachedBoundary> globalCache) {
-        this(boundariesDb, gridIndexDb, s2Helper, globalCache,
-                Caffeine.newBuilder().maximumSize(10_000).build());
-    }
+    private long lastCandidatesCellId = -1;
+    private long[] lastCandidates;
+    private Envelope lastCellEnvelope;
+
+    private double lastPointLon = Double.NaN;
+    private double lastPointLat = Double.NaN;
+    private final Map<BoundaryVersionKey, Boolean> lastPointContainment = new HashMap<>(16);
 
     public HierarchyCache(RocksDB boundariesDb,
                           RocksDB gridIndexDb,
@@ -85,6 +91,17 @@ public class HierarchyCache {
     }
 
     /**
+     * Byte-weighted cache of raw boundary timelines so planet-scale multi-version boundaries
+     * cannot exhaust the heap during POI sharding.
+     */
+    public static Cache<Long, CachedBoundary> newByteWeightedBoundaryCache(long maximumBytes) {
+        return Caffeine.newBuilder()
+                .maximumWeight(Math.max(1024L * 1024L, maximumBytes))
+                .weigher((Long _, CachedBoundary value) -> value.estimatedBytes())
+                .build();
+    }
+
+    /**
      * Cache of decoded S2 polygons, weighted by vertex count so large countries cannot blow up
      * the heap while small municipalities stay cheap. S2 polygons are far more compact than JTS
      * prepared geometries, which matters because this cache is shared by every POI worker.
@@ -92,7 +109,7 @@ public class HierarchyCache {
     public static Cache<BoundaryVersionKey, List<S2Polygon>> newDecodedCache(long maximumVertices) {
         return Caffeine.newBuilder()
                 .maximumWeight(maximumVertices)
-                .weigher((BoundaryVersionKey key, List<S2Polygon> polygons) -> {
+                .weigher((BoundaryVersionKey _, List<S2Polygon> polygons) -> {
                     int weight = 1;
                     for (S2Polygon polygon : polygons) {
                         weight += Math.max(1, polygon.getNumVertices());
@@ -108,30 +125,50 @@ public class HierarchyCache {
 
     public List<SimpleHierarchyItem> resolve(double lon, double lat, long epochSeconds) {
         long currentS2Cell = s2Helper.getS2CellId(lon, lat, S2Helper.GRID_LEVEL);
-        if (currentS2Cell == lastS2CellId && epochSeconds == lastEpochSecond
-                && lastHierarchy != null && lastCellFullyContained) {
+        if (currentS2Cell == lastS2CellId && lastHierarchy != null && lastCellFullyContained
+                && epochSeconds >= lastValidFrom && epochSeconds < lastValidTo) {
             return lastHierarchy;
         }
 
         lastHierarchy = refresh(lon, lat, currentS2Cell, epochSeconds);
         lastS2CellId = currentS2Cell;
-        lastEpochSecond = epochSeconds;
         return lastHierarchy;
     }
 
     private List<SimpleHierarchyItem> refresh(double lon, double lat, long cellId, long epochSeconds) {
-        long[] candidates = fetchGridCandidates(cellId);
-        List<CachedBoundaryVersion> lastActiveBoundaries = new ArrayList<>();
+        long[] candidates;
+        Envelope cellEnvelope;
+        if (cellId == lastCandidatesCellId) {
+            candidates = lastCandidates;
+            cellEnvelope = lastCellEnvelope;
+        } else {
+            candidates = fetchGridCandidates(cellId);
+            cellEnvelope = s2Helper.getCellEnvelope(cellId);
+            lastCandidatesCellId = cellId;
+            lastCandidates = candidates;
+            lastCellEnvelope = cellEnvelope;
+        }
 
-        Envelope cellEnvelope = s2Helper.getCellEnvelope(cellId);
+        if (lon != lastPointLon || lat != lastPointLat) {
+            lastPointLon = lon;
+            lastPointLat = lat;
+            lastPointContainment.clear();
+        }
+
+        List<CachedBoundaryVersion> lastActiveBoundaries = new ArrayList<>();
         boolean allLayersContainCell = true;
+        long windowStart = Long.MIN_VALUE;
+        long windowEnd = Long.MAX_VALUE;
 
         if (candidates != null) {
             for (long id : candidates) {
                 CachedBoundary cb = globalCache.get(id, this::fetchFromDb);
 
                 if (cb != null) {
-                    CachedBoundaryVersion version = cb.activeAt(epochSeconds);
+                    ActiveVersion active = cb.activeVersionWithWindow(epochSeconds);
+                    windowStart = Math.max(windowStart, active.windowStart);
+                    windowEnd = Math.min(windowEnd, active.windowEnd);
+                    CachedBoundaryVersion version = active.version;
                     if (version != null && contains(version, lon, lat)) {
                         lastActiveBoundaries.add(version);
 
@@ -148,25 +185,37 @@ public class HierarchyCache {
             }
         }
 
-        this.lastCellFullyContained = !lastActiveBoundaries.isEmpty() && allLayersContainCell;
+        this.lastCellFullyContained = !lastActiveBoundaries.isEmpty() && allLayersContainCell && windowStart < windowEnd;
+        this.lastValidFrom = windowStart;
+        this.lastValidTo = windowEnd;
 
-        return lastActiveBoundaries.stream()
-                .sorted(Comparator.comparingInt(CachedBoundaryVersion::level))
-                .map(v -> new SimpleHierarchyItem(v.level, "administrative", v.name, v.osmId, v.code))
-                .toList();
+        lastActiveBoundaries.sort(Comparator.comparingInt(CachedBoundaryVersion::level));
+        List<SimpleHierarchyItem> result = new ArrayList<>(lastActiveBoundaries.size());
+        for (CachedBoundaryVersion v : lastActiveBoundaries) {
+            result.add(new SimpleHierarchyItem(v.level, "administrative", v.name, v.osmId, v.code));
+        }
+        return result;
     }
 
     private boolean contains(CachedBoundaryVersion version, double lon, double lat) {
         if (version.mir != null && version.mir.contains(lon, lat)) return true;
         if (!version.antimeridianCrossing && !version.mbr.contains(lon, lat)) return false;
+        BoundaryVersionKey key = new BoundaryVersionKey(version.osmId, version.validFrom);
+        Boolean cached = lastPointContainment.get(key);
+        if (cached != null) return cached;
         List<S2Polygon> polygons = decodedCache.get(
-                new BoundaryVersionKey(version.osmId, version.validFrom),
-                key -> decodePolygons(version.geometryFormat, version.geometryData));
+                key,
+                _ -> decodePolygons(version.geometryFormat, version.geometryData));
         S2Point point = S2LatLng.fromDegrees(lat, lon).toPoint();
+        boolean result = false;
         for (S2Polygon polygon : polygons) {
-            if (polygon.contains(point)) return true;
+            if (polygon.contains(point)) {
+                result = true;
+                break;
+            }
         }
-        return false;
+        lastPointContainment.put(key, result);
+        return result;
     }
 
     private CachedBoundary fetchFromDb(long id) {
@@ -175,8 +224,15 @@ public class HierarchyCache {
             if (data == null) return null;
             Boundary b = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
 
+            CachedBoundaryVersion latest = fromBoundary(b, id);
+            // Countries, states, regions and counties (level <= 6) always resolve against their
+            // latest geometry in HierarchyCache, so skip copying historical geometry payloads.
+            if (latest.level() <= 6) {
+                return new CachedBoundary(List.of(latest), true);
+            }
+
             List<CachedBoundaryVersion> versions = new ArrayList<>(1 + b.historyLength());
-            versions.add(fromBoundary(b, id));
+            versions.add(latest);
             BoundaryVersion reusable = new BoundaryVersion();
             for (int i = 0; i < b.historyLength(); i++) {
                 b.history(reusable, i);
@@ -184,7 +240,7 @@ public class HierarchyCache {
             }
             // The stored timeline is [latest, oldest, ...]. Sort so activeAt can binary search.
             versions.sort(Comparator.comparingLong(v -> v.validFrom));
-            return new CachedBoundary(versions);
+            return new CachedBoundary(versions, false);
         } catch (Exception e) {
             log.warn("Failed to load boundary {}: {}", id, e.getMessage());
             return null;
@@ -237,21 +293,24 @@ public class HierarchyCache {
     private record EncodedGeometry(byte format, byte[] data) {
     }
 
+    private record ActiveVersion(CachedBoundaryVersion version, long windowStart, long windowEnd) {
+    }
+
     public record CachedBoundary(List<CachedBoundaryVersion> versions, boolean staticGeometry) {
-        public CachedBoundary(List<CachedBoundaryVersion> versions) {
-            this(versions, !versions.isEmpty() && versions.getLast().level() <= 6);
+        public int estimatedBytes() {
+            long total = 128L;
+            for (CachedBoundaryVersion v : versions) {
+                total += 160L + (v.geometryData != null ? v.geometryData.length : 0);
+            }
+            return (int) Math.clamp(total, 128L, Integer.MAX_VALUE);
         }
 
-        public CachedBoundaryVersion activeAt(long epochSeconds) {
+        private ActiveVersion activeVersionWithWindow(long epochSeconds) {
             if (versions.isEmpty()) {
-                return null;
+                return new ActiveVersion(null, Long.MIN_VALUE, Long.MAX_VALUE);
             }
-            // Countries, states and counties are stable at the scale of a hierarchy lookup.
-            // Using their latest geometry avoids rebuilding S2 indexes for thousands of
-            // near-identical historical versions, which dominated the POI phase. Municipality
-            // and district geometry keeps full per-version history.
             if (staticGeometry) {
-                return versions.getLast();
+                return new ActiveVersion(versions.getLast(), Long.MIN_VALUE, Long.MAX_VALUE);
             }
             int low = 0;
             int high = versions.size() - 1;
@@ -265,15 +324,19 @@ public class HierarchyCache {
                     high = mid - 1;
                 }
             }
+            boolean usedEarliestFallback = false;
             if (candidate < 0) {
-                // The query precedes our retained history (OSM boundary history starts later than
-                // POI history). Use the earliest known state rather than dropping the boundary,
-                // otherwise early historical POIs get an empty hierarchy.
                 candidate = 0;
+                usedEarliestFallback = true;
             }
             CachedBoundaryVersion version = versions.get(candidate);
-            if (version.validTo != 0 && epochSeconds >= version.validTo) return null;
-            return version;
+            long nextFrom = candidate + 1 < versions.size() ? versions.get(candidate + 1).validFrom : Long.MAX_VALUE;
+            if (version.validTo != 0 && epochSeconds >= version.validTo) {
+                return new ActiveVersion(null, version.validTo, nextFrom);
+            }
+            long start = usedEarliestFallback ? Long.MIN_VALUE : version.validFrom;
+            long end = version.validTo != 0 ? Math.min(version.validTo, nextFrom) : nextFrom;
+            return new ActiveVersion(version, start, end);
         }
     }
 

@@ -32,6 +32,12 @@ class ImportStatistics {
         buildingsProcessed.incrementAndGet();
     }
 
+    public void addBuildingsProcessed(long count) {
+        if (count > 0) {
+            buildingsProcessed.addAndGet(count);
+        }
+    }
+
     public void setBuildingsBytes(long buildings) {
         this.buildingsBytes = buildings;
     }
@@ -116,7 +122,6 @@ class ImportStatistics {
     private final AtomicLong buildingsExpected = new AtomicLong(0);
     private final AtomicLong buildingsProcessed = new AtomicLong(0);
     private final AtomicLong addressNodesFound = new AtomicLong(0);
-    private final AtomicLong addressNodesWithBuildingType = new AtomicLong(0);
 
     private volatile String currentPhase = "Initializing";
     private volatile boolean running = true;
@@ -159,12 +164,24 @@ class ImportStatistics {
         entitiesRead.incrementAndGet();
     }
 
+    public void addEntitiesRead(long count) {
+        if (count > 0) {
+            entitiesRead.addAndGet(count);
+        }
+    }
+
     public long getNodesCached() {
         return nodesCached.get();
     }
 
     public void incrementNodesCached() {
         nodesCached.incrementAndGet();
+    }
+
+    public void addNodesCached(long count) {
+        if (count > 0) {
+            nodesCached.addAndGet(count);
+        }
     }
 
     public long getNodesFound() {
@@ -223,8 +240,10 @@ class ImportStatistics {
         return historyVersionsRead.get();
     }
 
-    public void incrementHistoryVersionsRead() {
-        historyVersionsRead.incrementAndGet();
+    public void addHistoryVersionsRead(long count) {
+        if (count > 0) {
+            historyVersionsRead.addAndGet(count);
+        }
     }
 
     public long getHistoryVersionsTotal() {
@@ -245,6 +264,12 @@ class ImportStatistics {
 
     public void incrementPoiIndexRecRead() {
         poiIndexRecRead.incrementAndGet();
+    }
+
+    public void addPoiIndexRecRead(long count) {
+        if (count > 0) {
+            poiIndexRecRead.addAndGet(count);
+        }
     }
 
     public long getPoiIndexEntriesScanned() {
@@ -317,6 +342,12 @@ class ImportStatistics {
 
     public void incrementBoundaryPhaseEntitiesRead() {
         boundaryPhaseEntitiesRead.incrementAndGet();
+    }
+
+    public void addBoundaryPhaseEntitiesRead(long count) {
+        if (count > 0) {
+            boundaryPhaseEntitiesRead.addAndGet(count);
+        }
     }
 
     public void incrementAddressNodesFound() {

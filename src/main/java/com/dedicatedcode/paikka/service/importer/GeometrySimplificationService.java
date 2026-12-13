@@ -82,23 +82,23 @@ public class GeometrySimplificationService {
     /**
      * Simplify geometry based on administrative level.
      * 
-     * @param geometry Input geometry to simplify
      * @param adminLevel Administrative level (2=country, 4=state, etc.)
      * @return Simplified geometry with appropriate tolerance
      */
-    public Geometry simplifyByAdminLevel(Geometry geometry, int adminLevel) {
-        if (geometry == null) {
-            return null;
-        }
-
-        double tolerance = switch (adminLevel) {
+    public double getToleranceForAdminLevel(int adminLevel) {
+        return switch (adminLevel) {
             case 1 -> continentTolerance; // Continent / Supranational
             case 2 -> countryTolerance;   // Country
             case 4, 6 -> stateTolerance;  // State/Region
             default -> defaultTolerance;
         };
-        
-        return simplify(geometry, tolerance);
+    }
+
+    public Geometry simplifyByAdminLevel(Geometry geometry, int adminLevel) {
+        if (geometry == null) {
+            return null;
+        }
+        return simplify(geometry, getToleranceForAdminLevel(adminLevel));
     }
     
     /**

@@ -71,6 +71,112 @@ class HierarchyCacheTest {
         }
     }
 
+    @Test
+    void cellValidityWindowCacheInvalidatesAcrossVersionTransitions() throws Exception {
+        Path dir = Files.createTempDirectory("paikka-hierarchy-window-test");
+        Path boundariesPath = dir.resolve("boundaries");
+        Path gridPath = dir.resolve("grid_index");
+        S2Helper s2 = new S2Helper();
+
+        try (Options options = new Options().setCreateIfMissing(true);
+             RocksDB boundaries = RocksDB.open(options, boundariesPath.toString());
+             RocksDB grid = RocksDB.open(options, gridPath.toString())) {
+            // Large polygon with a MIR covering the entire level-12 S2 cell so the cell fast-path activates.
+            boundaries.put(longBytes(2L), boundaryWithMir(2L, "NewTown", 1_388_534_400L, 1_577_836_800L,
+                    "OldTown", 1_262_304_000L, 1_388_534_400L));
+
+            long cell = s2.getS2CellId(LON, LAT, S2Helper.GRID_LEVEL);
+            grid.put(longBytes(cell), s2.longArrayToByteArray(new long[]{2L}));
+        }
+
+        try (Options options = new Options().setCreateIfMissing(false);
+             RocksDB boundaries = RocksDB.openReadOnly(options, boundariesPath.toString());
+             RocksDB grid = RocksDB.openReadOnly(options, gridPath.toString())) {
+            HierarchyCache cache = new HierarchyCache(boundaries, grid, s2,
+                    HierarchyCache.newByteWeightedBoundaryCache(4L * 1024 * 1024),
+                    HierarchyCache.newDecodedCache(1_000_000));
+
+            // Two different timestamps in the same cell and same validity window -> fast-path hit.
+            assertEquals("OldTown", cache.resolve(LON, LAT, 1_270_000_000L).getFirst().name());
+            assertEquals("OldTown", cache.resolve(LON + 0.0001, LAT + 0.0001, 1_300_000_000L).getFirst().name());
+
+            // Crossing validTo into the next version in the same cell must NOT return stale OldTown.
+            assertEquals("NewTown", cache.resolve(LON + 0.0002, LAT + 0.0002, 1_400_000_000L).getFirst().name());
+            assertEquals("NewTown", cache.resolve(LON + 0.0003, LAT + 0.0003, 1_500_000_000L).getFirst().name());
+
+            // Crossing deletion timestamp in the same cell must return empty.
+            assertTrue(cache.resolve(LON + 0.0004, LAT + 0.0004, 1_600_000_000L).isEmpty());
+
+            // Querying before earliest validFrom uses earliest fallback.
+            assertEquals("OldTown", cache.resolve(LON, LAT, 1_000_000_000L).getFirst().name());
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static byte[] boundaryWithMir(long id, String latestName, long latestFrom, long latestTo,
+                                          String oldName, long oldFrom, long oldTo) {
+        FlatBufferBuilder fbb = new FlatBufferBuilder(1024);
+        GeometryFactory factory = new GeometryFactory();
+        Polygon polygon = factory.createPolygon(new Coordinate[]{
+                new Coordinate(LON - 1.0, LAT - 1.0),
+                new Coordinate(LON + 1.0, LAT - 1.0),
+                new Coordinate(LON + 1.0, LAT + 1.0),
+                new Coordinate(LON - 1.0, LAT + 1.0),
+                new Coordinate(LON - 1.0, LAT - 1.0)
+        });
+        EncodedGeometry encoded = GeometryCodec.encode(polygon);
+
+        int oldGeomData = Geometry.createDataVector(fbb, encoded.data());
+        int oldGeom = Geometry.createGeometry(fbb, oldGeomData, encoded.format());
+        int oldNameOffset = fbb.createString(oldName);
+        int oldCodeOffset = fbb.createString("OT");
+        BoundaryVersion.startBoundaryVersion(fbb);
+        BoundaryVersion.addValidFrom(fbb, oldFrom);
+        BoundaryVersion.addValidTo(fbb, oldTo);
+        BoundaryVersion.addVersion(fbb, 1);
+        BoundaryVersion.addLevel(fbb, 8);
+        BoundaryVersion.addName(fbb, oldNameOffset);
+        BoundaryVersion.addCode(fbb, oldCodeOffset);
+        BoundaryVersion.addMinX(fbb, LON - 1.0);
+        BoundaryVersion.addMinY(fbb, LAT - 1.0);
+        BoundaryVersion.addMaxX(fbb, LON + 1.0);
+        BoundaryVersion.addMaxY(fbb, LAT + 1.0);
+        BoundaryVersion.addMirMinX(fbb, LON - 0.5);
+        BoundaryVersion.addMirMinY(fbb, LAT - 0.5);
+        BoundaryVersion.addMirMaxX(fbb, LON + 0.5);
+        BoundaryVersion.addMirMaxY(fbb, LAT + 0.5);
+        BoundaryVersion.addGeometry(fbb, oldGeom);
+        int oldVersion = BoundaryVersion.endBoundaryVersion(fbb);
+        int history = Boundary.createHistoryVector(fbb, new int[]{oldVersion});
+
+        int geomData = Geometry.createDataVector(fbb, encoded.data());
+        int geom = Geometry.createGeometry(fbb, geomData, encoded.format());
+        int nameOffset = fbb.createString(latestName);
+        int codeOffset = fbb.createString("NT");
+        Boundary.startBoundary(fbb);
+        Boundary.addOsmId(fbb, id);
+        Boundary.addLevel(fbb, 8);
+        Boundary.addName(fbb, nameOffset);
+        Boundary.addCode(fbb, codeOffset);
+        Boundary.addMinX(fbb, LON - 1.0);
+        Boundary.addMinY(fbb, LAT - 1.0);
+        Boundary.addMaxX(fbb, LON + 1.0);
+        Boundary.addMaxY(fbb, LAT + 1.0);
+        Boundary.addMirMinX(fbb, LON - 0.5);
+        Boundary.addMirMinY(fbb, LAT - 0.5);
+        Boundary.addMirMaxX(fbb, LON + 0.5);
+        Boundary.addMirMaxY(fbb, LAT + 0.5);
+        Boundary.addGeometry(fbb, geom);
+        Boundary.addValidFrom(fbb, latestFrom);
+        Boundary.addValidTo(fbb, latestTo);
+        Boundary.addVersion(fbb, 2);
+        Boundary.addHistory(fbb, history);
+        int root = Boundary.endBoundary(fbb);
+        fbb.finish(root);
+        return fbb.sizedByteArray();
+    }
+
     private static byte[] boundary(long id, String latestName, long latestFrom, long latestTo,
                                    String oldName, long oldFrom, long oldTo) {
         FlatBufferBuilder fbb = new FlatBufferBuilder(1024);

@@ -120,6 +120,51 @@ class BoundaryGeometryHistoryTest {
         assertTrue(geometry.getArea() < 0.85, "hole area must be subtracted, area=" + geometry.getArea());
     }
 
+    @Test
+    void foldedEditWithinCheckpointWindowKeepsLiveBoundaryOpen() throws Exception {
+        Path foldedDataDir = Files.createTempDirectory("paikka-boundary-folded-test");
+        try {
+            PaikkaConfiguration cfg = new PaikkaConfiguration();
+            cfg.setDataDir(foldedDataDir.toString());
+            PaikkaConfiguration.ImportConfiguration importCfg = new PaikkaConfiguration.ImportConfiguration();
+            importCfg.setThreads(2);
+            importCfg.setHistoryEnabled(true);
+            // 10-year checkpoint interval forces the 2014 way edit inside the fold window of 2010.
+            importCfg.setBoundaryHistoryCheckpointIntervalSeconds(10L * 365 * 86_400);
+            cfg.setImportConfiguration(importCfg);
+            PaikkaConfiguration.SimplificationConfiguration simp = new PaikkaConfiguration.SimplificationConfiguration();
+            simp.setContinentTolerance(0.005);
+            simp.setCountryTolerance(0.00045);
+            simp.setStateTolerance(0.00009);
+            simp.setPoiTolerance(0.000018);
+            simp.setDefaultTolerance(0.000045);
+            cfg.setSimplificationConfiguration(simp);
+
+            new ImportService(s2Helper, new GeometrySimplificationService(cfg), cfg, "test")
+                    .importData(Collections.singletonList(tempImportFile.toString()), foldedDataDir.toString());
+
+            try (Options options = new Options();
+                 RocksDB db = RocksDB.open(options, foldedDataDir.resolve("boundaries").toString())) {
+                byte[] data = db.get(s2Helper.longToByteArray(100L));
+                assertNotNull(data);
+                Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+                assertEquals(0L, boundary.validTo(), "live boundary must keep validTo == 0 after folded edit");
+                assertEquals(0, boundary.historyLength(), "edits within checkpoint window should fold into one state");
+
+                Geometry geom = boundary.geometry();
+                byte[] encoded = new byte[geom.dataLength()];
+                for (int i = 0; i < encoded.length; i++) encoded[i] = (byte) geom.data(i);
+                org.locationtech.jts.geom.Geometry jts = GeometryCodec.decode((byte) geom.format(), encoded);
+                assertNotNull(jts);
+                assertTrue(jts.isValid());
+                assertEquals(1.2, jts.getEnvelopeInternal().getMaxX(), 0.01,
+                        "live geometry must still reflect the latest moved node/way");
+            }
+        } finally {
+            deleteDirectory(foldedDataDir.toFile());
+        }
+    }
+
     private org.locationtech.jts.geom.Geometry boundaryGeometry(long osmId) throws Exception {
         try (Options options = new Options();
              RocksDB db = RocksDB.open(options, tempDataDir.resolve("boundaries").toString())) {
