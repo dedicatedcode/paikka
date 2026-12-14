@@ -16,7 +16,10 @@
 
 package com.dedicatedcode.paikka.service.importer;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -152,6 +155,7 @@ class ImportStatistics {
     private volatile long tmpPoiBytes;
     private volatile long tmpTotalBytes;
     private volatile long tmpAppendBytes;
+    private final Map<String, Long> tmpDbSizes = Collections.synchronizedMap(new LinkedHashMap<>());
 
     private final int TOTAL_STEPS = 9;
     private volatile int currentStep = 0;
@@ -601,6 +605,12 @@ class ImportStatistics {
         this.tmpTotalBytes = v;
     }
 
+    public void recordTmpDbSize(String name, long bytes) {
+        if (name != null) {
+            tmpDbSizes.put(name, Math.max(0L, bytes));
+        }
+    }
+
     public void recordError(Stage stage, Kind kind, Long osmId, String operation, Exception e) {
         errorsTotal.incrementAndGet();
 
@@ -879,15 +889,25 @@ class ImportStatistics {
         System.out.println("  • building_shards:  " + formatSize(getBuildingsBytes()));
 
         System.out.println("\n\033[1;37m🧹 Temporary DBs:\033[0m " + formatSize(getTmpTotalBytes()));
-        System.out.println("  • grid_index:         " + formatSize(getTmpGridBytes()));
-        System.out.println("  • building_grid_index:" + formatSize(getTmpBuildingGridBytes()));
-        System.out.println("  • node_cache:         " + formatSize(getTmpNodeBytes()));
-        System.out.println("  • way_index:          " + formatSize(getTmpWayBytes()));
-        System.out.println("  • boundary_way_index: " + formatSize(getTmpBoundaryWayBytes()));
-        System.out.println("  • needed_nodes:       " + formatSize(getTmpNeededBytes()));
-        System.out.println("  • rel_index:          " + formatSize(getTmpRelBytes()));
-        System.out.println("  • poi_index:          " + formatSize(getTmpPoiBytes()));
-        System.out.println("  • append_index:       " + formatSize(getTmpAppendBytes()));
+        synchronized (tmpDbSizes) {
+            if (!tmpDbSizes.isEmpty()) {
+                int labelWidth = tmpDbSizes.keySet().stream().mapToInt(String::length).max().orElse(12) + 1;
+                for (Map.Entry<String, Long> entry : tmpDbSizes.entrySet()) {
+                    System.out.printf("  • %-" + labelWidth + "s %s%n",
+                            entry.getKey() + ":", formatSize(entry.getValue()));
+                }
+            } else {
+                System.out.println("  • grid_index:         " + formatSize(getTmpGridBytes()));
+                System.out.println("  • building_grid_index:" + formatSize(getTmpBuildingGridBytes()));
+                System.out.println("  • node_cache:         " + formatSize(getTmpNodeBytes()));
+                System.out.println("  • way_index:          " + formatSize(getTmpWayBytes()));
+                System.out.println("  • boundary_way_index: " + formatSize(getTmpBoundaryWayBytes()));
+                System.out.println("  • needed_nodes:       " + formatSize(getTmpNeededBytes()));
+                System.out.println("  • rel_index:          " + formatSize(getTmpRelBytes()));
+                System.out.println("  • poi_index:          " + formatSize(getTmpPoiBytes()));
+                System.out.println("  • append_index:       " + formatSize(getTmpAppendBytes()));
+            }
+        }
         System.out.println();
     }
 

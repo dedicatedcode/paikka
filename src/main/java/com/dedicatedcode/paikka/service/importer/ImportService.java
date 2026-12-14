@@ -459,20 +459,32 @@ public class ImportService {
             groupHistoricalVersions(poiVersionDb, nodeVersionDb, poiIndexDb, stats);
 
             // poiVersionDb is no longer needed; release native memory and scratch space early.
-            tmpTotalBytes += closeAndDeleteTempDb(poiVersionDb, poiVersionDbPath);
+            long poiVersionBytes = closeAndDeleteTempDb(poiVersionDb, poiVersionDbPath);
             poiVersionDb = null;
+            stats.recordTmpDbSize("poi_version_index", poiVersionBytes);
+            tmpTotalBytes += poiVersionBytes;
 
             gridIndexDb = RocksDB.open(gridOpts, gridIndexDbPath.toString());
             stats.setCurrentPhase(5, "1.3: Processing historical administrative boundaries");
-            processAdministrativeBoundariesHistorical(relVersionDb, nodeVersionDb, wayVersionDb,
+            long gridAppendBytes = processAdministrativeBoundariesHistorical(relVersionDb, nodeVersionDb, wayVersionDb,
                                                       gridIndexDb, gridAppendDbPath, gridOpts, boundariesDb, stats);
+            stats.recordTmpDbSize("grid_append", gridAppendBytes);
+            tmpTotalBytes += gridAppendBytes;
 
-            tmpTotalBytes += closeAndDeleteTempDb(relVersionDb, relVersionDbPath);
+            long relVersionBytes = closeAndDeleteTempDb(relVersionDb, relVersionDbPath);
             relVersionDb = null;
-            tmpTotalBytes += closeAndDeleteTempDb(wayVersionDb, wayVersionDbPath);
+            stats.recordTmpDbSize("rel_version_index", relVersionBytes);
+            tmpTotalBytes += relVersionBytes;
+
+            long wayVersionBytes = closeAndDeleteTempDb(wayVersionDb, wayVersionDbPath);
             wayVersionDb = null;
-            tmpTotalBytes += closeAndDeleteTempDb(nodeVersionDb, nodeVersionDbPath);
+            stats.recordTmpDbSize("way_version_index", wayVersionBytes);
+            tmpTotalBytes += wayVersionBytes;
+
+            long nodeVersionBytes = closeAndDeleteTempDb(nodeVersionDb, nodeVersionDbPath);
             nodeVersionDb = null;
+            stats.recordTmpDbSize("node_version_cache", nodeVersionBytes);
+            tmpTotalBytes += nodeVersionBytes;
 
             appendBuildingDb = RocksDB.open(appendOpts, appendBuildingDbPath.toString());
             stats.setCurrentPhase(6, "1.4: Processing historical building boundaries");
@@ -485,11 +497,13 @@ public class ImportService {
             long poiIndexBytes = closeAndDeleteTempDb(poiIndexDb, poiIndexDbPath);
             poiIndexDb = null;
             stats.setTmpPoiBytes(poiIndexBytes);
+            stats.recordTmpDbSize("poi_index", poiIndexBytes);
             tmpTotalBytes += poiIndexBytes;
 
             long gridBytes = closeAndDeleteTempDb(gridIndexDb, gridIndexDbPath);
             gridIndexDb = null;
             stats.setTmpGridBytes(gridBytes);
+            stats.recordTmpDbSize("grid_index", gridBytes);
             tmpTotalBytes += gridBytes;
 
             stats.setCurrentPhase(8, "2.2: Compacting historical POIs");
@@ -498,13 +512,16 @@ public class ImportService {
             long appendBytes = closeAndDeleteTempDb(appendDb, appendDbPath);
             appendDb = null;
             stats.setTmpAppendBytes(appendBytes);
+            stats.recordTmpDbSize("append_poi", appendBytes);
             tmpTotalBytes += appendBytes;
 
             stats.setCurrentPhase(9, "2.3: Compacting historical Buildings");
             compactBuildingShards(appendBuildingDb, buildingsDb, stats);
 
-            tmpTotalBytes += closeAndDeleteTempDb(appendBuildingDb, appendBuildingDbPath);
+            long appendBuildingBytes = closeAndDeleteTempDb(appendBuildingDb, appendBuildingDbPath);
             appendBuildingDb = null;
+            stats.recordTmpDbSize("append_building", appendBuildingBytes);
+            tmpTotalBytes += appendBuildingBytes;
             stats.setTmpTotalBytes(tmpTotalBytes);
 
             stats.stop();
@@ -685,10 +702,16 @@ public class ImportService {
                                     boolean hasTags = tagEnd > tagStart;
                                     boolean candidate = false;
                                     boolean isAddr = false;
+                                    double nodeLat = Double.NaN;
+                                    double nodeLon = Double.NaN;
                                     if (visible && hasTags) {
-                                        if (strings == null) strings = extractStringTable(block);
-                                        isAddr = hasAddressTagsDense(strings, dense, tagStart, tagEnd);
-                                        candidate = isAddr || isPoiTagsDense(strings, dense, tagStart, tagEnd);
+                                        nodeLat = 1e-9 * (latOffset + ((long) granularity * latRaw));
+                                        nodeLon = 1e-9 * (lonOffset + ((long) granularity * lonRaw));
+                                        if (isValidLatLon(nodeLat, nodeLon)) {
+                                            if (strings == null) strings = extractStringTable(block);
+                                            isAddr = hasAddressTagsDense(strings, dense, tagStart, tagEnd);
+                                            candidate = isAddr || isPoiTagsDense(strings, dense, tagStart, tagEnd);
+                                        }
                                     }
 
                                     boolean boundaryClosingMarker = !candidate && !lastNodeCandidate
@@ -700,8 +723,8 @@ public class ImportService {
                                         rec.visible = visible;
                                         rec.candidate = candidate;
                                         if (candidate) {
-                                            rec.lat = 1e-9 * (latOffset + ((long) granularity * latRaw));
-                                            rec.lon = 1e-9 * (lonOffset + ((long) granularity * lonRaw));
+                                            rec.lat = nodeLat;
+                                            rec.lon = nodeLon;
                                             rec.rec = buildPoiIndexRecFromDenseTags(strings, dense, tagStart, tagEnd);
                                             stats.incrementNodesFound();
                                             if (isAddr) stats.incrementAddressNodesFound();
@@ -733,8 +756,9 @@ public class ImportService {
                                 boolean visible = isVisible(node);
                                 long timestamp = entityTimestampSeconds(node);
                                 int version = entityVersion(node);
-                                boolean isAddr = visible && hasAddressTags(node);
-                                boolean candidate = visible && (isAddr || isPoi(node));
+                                boolean validCoord = visible && isValidLatLon(node.getLatitude(), node.getLongitude());
+                                boolean isAddr = validCoord && hasAddressTags(node);
+                                boolean candidate = validCoord && (isAddr || isPoi(node));
                                 boolean boundaryClosingMarker = !candidate && !lastNodeCandidate
                                         && id == firstNodeIdInBlock && !emittedFirstNodeNonCandidate;
                                 if (candidate || lastNodeCandidate || boundaryClosingMarker) {
@@ -1142,6 +1166,12 @@ public class ImportService {
                                 if (!neededNodes.contains(id)) continue;
 
                                 boolean visible = !hasVisible || info.getVisible(i);
+                                double lat = visible ? 1e-9 * (latOffset + ((long) granularity * latRaw)) : Double.NaN;
+                                double lon = visible ? 1e-9 * (lonOffset + ((long) granularity * lonRaw)) : Double.NaN;
+                                // Treat out-of-range sentinel coordinates (e.g. osmium's 214.7483647) as unavailable.
+                                if (visible && !isValidLatLon(lat, lon)) {
+                                    visible = false;
+                                }
                                 // Skip consecutive tag-only edits that did not change visibility or coordinates.
                                 if (id == prevWrittenId && visible == prevVisible
                                         && (!visible || (latRaw == prevLatRaw && lonRaw == prevLonRaw))) {
@@ -1159,8 +1189,8 @@ public class ImportService {
                                 rec.version = hasVersion ? info.getVersion(i) : 0;
                                 rec.visible = visible;
                                 if (visible) {
-                                    rec.lat = 1e-9 * (latOffset + ((long) granularity * latRaw));
-                                    rec.lon = 1e-9 * (lonOffset + ((long) granularity * lonRaw));
+                                    rec.lat = lat;
+                                    rec.lon = lon;
                                 }
                                 writer.put(key, encodeNodeVersionRec(rec));
                                 prevWrittenId = id;
@@ -1187,6 +1217,11 @@ public class ImportService {
                                 boolean visible = !info.hasVisible() || info.getVisible();
                                 long latRaw = protoNode.getLat();
                                 long lonRaw = protoNode.getLon();
+                                double lat = visible ? 1e-9 * (latOffset + ((long) granularity * latRaw)) : Double.NaN;
+                                double lon = visible ? 1e-9 * (lonOffset + ((long) granularity * lonRaw)) : Double.NaN;
+                                if (visible && !isValidLatLon(lat, lon)) {
+                                    visible = false;
+                                }
                                 if (id == prevWrittenId && visible == prevVisible
                                         && (!visible || (latRaw == prevLatRaw && lonRaw == prevLonRaw))) {
                                     continue;
@@ -1198,8 +1233,8 @@ public class ImportService {
                                 rec.version = info.hasVersion() ? info.getVersion() : 0;
                                 rec.visible = visible;
                                 if (visible) {
-                                    rec.lat = 1e-9 * (latOffset + ((long) granularity * latRaw));
-                                    rec.lon = 1e-9 * (lonOffset + ((long) granularity * lonRaw));
+                                    rec.lat = lat;
+                                    rec.lon = lon;
                                 }
                                 writer.put(key, encodeNodeVersionRec(rec));
                                 prevWrittenId = id;
@@ -1666,7 +1701,7 @@ public class ImportService {
         Coordinate[] raw = new Coordinate[n];
         for (int i = 0; i < n; i++) {
             NodeVersionRec node = nodeAtFromTimeline(wayNodes.get(nodeIds[i]), timestamp);
-            if (node == null || !node.visible) return null;
+            if (node == null || !node.visible || !isValidLatLon(node.lat, node.lon)) return null;
             raw[i] = new Coordinate(node.lon, node.lat);
         }
         if (!raw[0].equals2D(raw[n - 1])) {
@@ -1702,7 +1737,7 @@ public class ImportService {
         buf[offset + 7] = (byte) v;
     }
 
-    private void processAdministrativeBoundariesHistorical(RocksDB relVersionDb,
+    private long processAdministrativeBoundariesHistorical(RocksDB relVersionDb,
                                                            RocksDB nodeVersionDb,
                                                            RocksDB wayVersionDb,
                                                            RocksDB gridIndexDb,
@@ -1720,13 +1755,14 @@ public class ImportService {
         int workerCount = Math.min(requestedThreads, maxWorkers);
         List<long[]> tasks = boundaryRelationTasks(relVersionDb);
         if (tasks.isEmpty()) {
-            return;
+            return 0L;
         }
         int numWorkers = Math.min(workerCount, tasks.size());
         AtomicInteger nextTask = new AtomicInteger(0);
         CountDownLatch latch = new CountDownLatch(numWorkers);
         ConcurrentHashMap<Long, long[]> enclavesByHost = new ConcurrentHashMap<>();
 
+        long gridAppendBytes = 0L;
         RocksDB gridAppendDb = RocksDB.open(gridOpts, gridAppendDbPath.toString());
         try {
             try (ExecutorService executor = createExecutorService(numWorkers)) {
@@ -1763,12 +1799,13 @@ public class ImportService {
             // Merge lock-free (cellId, osmId) entries sequentially into cellId -> long[] in gridIndexDb.
             mergeGridAppendIntoIndex(gridAppendDb, gridIndexDb, stats);
         } finally {
-            closeAndDeleteTempDb(gridAppendDb, gridAppendDbPath);
+            gridAppendBytes = closeAndDeleteTempDb(gridAppendDb, gridAppendDbPath);
         }
 
         // Relation-member enclaves (e.g. Berlin inside Brandenburg) can only be subtracted once
         // every boundary geometry exists in the database.
         applyEnclaveHoles(enclavesByHost, boundariesDb, numWorkers, stats);
+        return gridAppendBytes;
     }
 
     private void mergeGridAppendIntoIndex(RocksDB gridAppendDb, RocksDB gridIndexDb, ImportStatistics stats) throws Exception {
@@ -2508,7 +2545,8 @@ public class ImportService {
                 Coordinate coord = nodeCoordCache.get(nodeId);
                 if (coord == null && !nodeCoordCache.containsKey(nodeId)) {
                     NodeVersionRec node = seekNodeAt(nodeId, timestamp, nodeIt, keyBuf16);
-                    coord = (node != null && node.visible) ? new Coordinate(node.lon, node.lat) : null;
+                    coord = (node != null && node.visible && isValidLatLon(node.lat, node.lon))
+                            ? new Coordinate(node.lon, node.lat) : null;
                     nodeCoordCache.put(nodeId, coord);
                 }
                 if (coord == null) {
@@ -2712,16 +2750,21 @@ public class ImportService {
         return result;
     }
 
-    private List<S2CellId> boundaryGridCovering(org.locationtech.jts.geom.Geometry geometry,
-                                                long osmId,
-                                                ImportStatistics stats) {
+    List<S2CellId> boundaryGridCovering(org.locationtech.jts.geom.Geometry geometry,
+                                        long osmId,
+                                        ImportStatistics stats) {
         if (geometry == null || geometry.isEmpty()) {
             return null;
         }
         Envelope envelope = geometry.getEnvelopeInternal();
+        // Antimeridian-crossing rings are intentionally unwrapped by +-360 deg during stitching
+        // (e.g. Russia / USA can span [-182, +180]), so longitudes up to +-540 are valid while
+        // latitudes must stay within [-90, 90]. S2 converts unwrapped longitudes seamlessly onto the sphere.
         if (!Double.isFinite(envelope.getMinX()) || !Double.isFinite(envelope.getMinY())
                 || !Double.isFinite(envelope.getMaxX()) || !Double.isFinite(envelope.getMaxY())
-                || envelope.getWidth() > 360.001 || envelope.getHeight() > 180.001) {
+                || envelope.getMinY() < -90.001 || envelope.getMaxY() > 90.001
+                || envelope.getMinX() < -540.001 || envelope.getMaxX() > 540.001
+                || envelope.getHeight() > 180.001) {
             recordBoundaryGridError(osmId, stats, "boundary-grid-invalid-envelope",
                     "invalid envelope " + envelope);
             return null;
@@ -2748,9 +2791,7 @@ public class ImportService {
             }
         }
 
-        S2LatLngRect bounds = S2LatLngRect.fromPointPair(
-                S2LatLng.fromDegrees(envelope.getMinY(), envelope.getMinX()),
-                S2LatLng.fromDegrees(envelope.getMaxY(), envelope.getMaxX()));
+        S2LatLngRect bounds = envelopeToS2Rect(envelope);
         List<S2CellId> covering = boundaryGridCovering(bounds, S2Helper.GRID_LEVEL);
         if (covering != null) {
             return covering;
@@ -2764,6 +2805,36 @@ public class ImportService {
                             + " envelope=" + envelope);
         }
         return covering;
+    }
+
+    static boolean isValidLatLon(double lat, double lon) {
+        return Double.isFinite(lat) && Double.isFinite(lon)
+                && lat >= -90.0 && lat <= 90.0
+                && lon >= -180.0 && lon <= 180.0;
+    }
+
+    static S2LatLngRect envelopeToS2Rect(Envelope envelope) {
+        double minLat = Math.max(-90.0, Math.min(90.0, envelope.getMinY()));
+        double maxLat = Math.max(-90.0, Math.min(90.0, envelope.getMaxY()));
+        com.google.common.geometry.R1Interval latInterval =
+                new com.google.common.geometry.R1Interval(Math.toRadians(minLat), Math.toRadians(maxLat));
+        com.google.common.geometry.S1Interval lngInterval;
+        if (envelope.getWidth() >= 360.0) {
+            lngInterval = com.google.common.geometry.S1Interval.full();
+        } else {
+            double lo = normalizeLongitudeDegrees(envelope.getMinX());
+            double hi = normalizeLongitudeDegrees(envelope.getMaxX());
+            lngInterval = new com.google.common.geometry.S1Interval(Math.toRadians(lo), Math.toRadians(hi));
+        }
+        return new S2LatLngRect(latInterval, lngInterval);
+    }
+
+    private static double normalizeLongitudeDegrees(double lon) {
+        double normalized = ((lon + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+        if (normalized == -180.0 && lon > 0) {
+            return 180.0;
+        }
+        return normalized;
     }
 
     private List<S2CellId> boundaryGridCovering(S2LatLngRect bounds, int maxLevel) {
@@ -3763,6 +3834,9 @@ public class ImportService {
                             for (int idx = 0; idx < nodes.size(); idx++) {
                                 if (presence.get(idx) != null) {
                                     OsmNode n = nodes.get(idx);
+                                    if (!isValidLatLon(n.getLatitude(), n.getLongitude())) {
+                                        continue;
+                                    }
                                     valueBuffer.clear();
                                     valueBuffer.putDouble(n.getLatitude());
                                     valueBuffer.putDouble(n.getLongitude());
@@ -5157,7 +5231,10 @@ public class ImportService {
             for (byte[] value : values) {
                 if (value != null && value.length == 16) {
                     ByteBuffer buffer = ByteBuffer.wrap(value);
-                    coordinates.add(new Coordinate(buffer.getDouble(8), buffer.getDouble(0)));
+                    double lat = buffer.getDouble(0);
+                    double lon = buffer.getDouble(8);
+                    if (!isValidLatLon(lat, lon)) return null;
+                    coordinates.add(new Coordinate(lon, lat));
                 } else return null;
             }
             return coordinates.size() >= 2 ? coordinates : null;
@@ -5693,6 +5770,17 @@ public class ImportService {
         stats.setTmpPoiBytes(poi);
         stats.setTmpAppendBytes(append);
         stats.setTmpTotalBytes(tmpTotal);
+
+        stats.recordTmpDbSize("grid_index", grid);
+        stats.recordTmpDbSize("building_grid_index", buildingGrid);
+        stats.recordTmpDbSize("node_cache", node);
+        stats.recordTmpDbSize("way_index", way);
+        stats.recordTmpDbSize("boundary_way_index", boundaryWay);
+        stats.recordTmpDbSize("needed_nodes", needed);
+        stats.recordTmpDbSize("rel_index", rel);
+        stats.recordTmpDbSize("poi_index", poi);
+        stats.recordTmpDbSize("append_poi", append);
+        stats.recordTmpDbSize("append_building", appendBuilding);
     }
 
 

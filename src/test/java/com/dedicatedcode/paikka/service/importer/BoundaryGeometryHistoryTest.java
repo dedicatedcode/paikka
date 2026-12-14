@@ -18,8 +18,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Point;
+import org.locationtech.jts.geom.Polygon;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 
@@ -163,6 +165,58 @@ class BoundaryGeometryHistoryTest {
         } finally {
             deleteDirectory(foldedDataDir.toFile());
         }
+    }
+
+    @Test
+    void antimeridianUnwrappedBoundaryProducesValidGridCovering() {
+        // Mirrors Russia (r60189) / USA (r148838): one part sits near +180 and an antimeridian-
+        // crossing part is unwrapped past -180, making envelope width > 360 deg.
+        Polygon eastPart = GEOMETRY_FACTORY.createPolygon(new Coordinate[]{
+                new Coordinate(175.0, 60.0),
+                new Coordinate(180.0, 60.0),
+                new Coordinate(180.0, 65.0),
+                new Coordinate(175.0, 65.0),
+                new Coordinate(175.0, 60.0)
+        });
+        Polygon unwrappedCrossingPart = GEOMETRY_FACTORY.createPolygon(new Coordinate[]{
+                new Coordinate(-182.0, 60.0),
+                new Coordinate(-178.0, 60.0),
+                new Coordinate(-178.0, 65.0),
+                new Coordinate(-182.0, 65.0),
+                new Coordinate(-182.0, 60.0)
+        });
+        org.locationtech.jts.geom.MultiPolygon russiaLike = GEOMETRY_FACTORY.createMultiPolygon(
+                new Polygon[]{eastPart, unwrappedCrossingPart});
+        assertTrue(russiaLike.getEnvelopeInternal().getWidth() > 360.0);
+
+        PaikkaConfiguration cfg = new PaikkaConfiguration();
+        ImportService service = new ImportService(s2Helper, new GeometrySimplificationService(cfg), cfg, "test");
+        ImportStatistics stats = new ImportStatistics();
+
+        var covering = service.boundaryGridCovering(russiaLike, 60189L, stats);
+        assertNotNull(covering, "antimeridian-unwrapped boundary must still produce an S2 covering");
+        assertFalse(covering.isEmpty());
+        assertEquals(0, stats.getErrorsTotal(), "antimeridian-unwrapped boundary must not record grid errors");
+
+        // Fallback S2LatLngRect conversion must also produce valid rects for >360 and crossing envelopes.
+        var fullWrapRect = ImportService.envelopeToS2Rect(new Envelope(-181.9888775, 180.0, 41.185, 82.058));
+        assertTrue(fullWrapRect.isValid());
+        assertTrue(fullWrapRect.lng().isFull());
+
+        var crossingRect = ImportService.envelopeToS2Rect(new Envelope(177.0, 182.0, -20.0, -15.0));
+        assertTrue(crossingRect.isValid());
+        assertTrue(crossingRect.lng().isInverted());
+    }
+
+    @Test
+    void sentinelCoordinatesAreRejected() {
+        assertFalse(ImportService.isValidLatLon(214.7483647, 214.7483647));
+        assertFalse(ImportService.isValidLatLon(90.001, 10.0));
+        assertFalse(ImportService.isValidLatLon(10.0, -180.001));
+        assertFalse(ImportService.isValidLatLon(Double.NaN, 10.0));
+        assertTrue(ImportService.isValidLatLon(52.52, 13.405));
+        assertTrue(ImportService.isValidLatLon(-90.0, -180.0));
+        assertTrue(ImportService.isValidLatLon(90.0, 180.0));
     }
 
     private org.locationtech.jts.geom.Geometry boundaryGeometry(long osmId) throws Exception {
