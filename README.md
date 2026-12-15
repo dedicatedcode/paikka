@@ -17,10 +17,13 @@ PAIKKA is a specialized reverse geocoding service designed to provide high-perfo
 
 PAIKKA provides fast, scalable reverse geocoding capabilities by processing OpenStreetMap data and serving it through a REST API and web interface. It's designed to handle planet-scale datasets efficiently while maintaining low latency for geocoding requests.
 
+As far as we know, PAIKKA is the only reverse geocoder that can tell you **what was at a given coordinate on any past date**, or retrieve a place's **full change history** over time.
+
 ## Why PAIKKA?
 
 Standard geocoding solutions often fall short for specific personal tracking needs. PAIKKA was built to solve these challenges:
 
+- **One of a Kind:** No other known reverse geocoder offers point-in-time history. PAIKKA can reconstruct what any location looked like on a past date, or return a place's complete change timeline.
 - **Meaningful Results:** Optimized for the specific usage patterns and location data needed for Reitti.
 - **Boundary Intelligence:** Unlike many light geocoders, PAIKKA includes administrative boundaries on nodes when available.
 - **Resource Efficient:** A computationally light solution that doesn't require massive infrastructure.
@@ -30,6 +33,27 @@ Standard geocoding solutions often fall short for specific personal tracking nee
 
 [Reitti](https://github.com/dedicatedcode/reitti) is a comprehensive personal location tracking and analysis application that helps you understand your movement patterns and significant places. PAIKKA acts as the dedicated "location engine" for Reitti, converting raw GPS
 coordinates into human-readable context.
+
+## Point-in-Time History
+
+Most reverse geocoders only ever answer *"what is here right now?"* PAIKKA can also answer *"what was here on this date?"* — and reconstruct the full story of how a place has changed over the years.
+
+As far as we know, this is **unique among reverse geocoders**: no other known service lets you resolve coordinates to how they looked on a past date, or fetch a place's complete change timeline. This makes it possible to re-live movement data from weeks, months, or years ago with the place context that existed *then* — not what exists today.
+
+A few examples:
+
+```bash
+# What was at these coordinates at the start of 2011-06-01 (UTC)?
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&date=2011-06-01'
+
+# The full raw timeline of every change at these coordinates
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&history=full'
+
+# A presentation-ready timeline with short-lived edits folded forward
+curl 'http://localhost:8080/api/v1/reverse?lat=52.52&lon=13.405&history=merged'
+```
+
+See [Historical Data (Point-in-Time History)](#historical-data-point-in-time-history) below for how to import a dataset with history enabled.
 
 ## Limitations
 
@@ -66,6 +90,7 @@ coordinates into human-readable context.
 ## Features
 
 - **High performance geocoding** – Fast and efficient reverse geocoding
+- **Point-in-time history** – Resolve coordinates to how they looked on any past date, or fetch a place's complete change timeline — something no other known reverse geocoder matches
 - **RESTful API** – Simple HTTP endpoints for geocoding operations
 - **Web Dashboard** – Administrative interface for monitoring and statistics
 - **Boundary support** – Administrative boundary data for hierarchical location information
@@ -176,9 +201,9 @@ PAIKKA includes helper scripts to simplify data preparation:
    ./scripts/import.sh filtered.osm.pbf
    ```
 
-### Historical Data (optional)
+### Historical Data (Point-in-Time History)
 
-PAIKKA can store inline historical timelines for POIs, buildings and
+PAIKKA's one-of-a-kind point-in-time history requires importing a history extract. PAIKKA can store inline historical timelines for POIs, buildings and
 administrative boundaries. Modern lookups remain the default and are not
 slowed down unless history is requested.
 
