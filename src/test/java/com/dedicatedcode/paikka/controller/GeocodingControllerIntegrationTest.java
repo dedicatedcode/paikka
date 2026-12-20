@@ -119,4 +119,41 @@ class GeocodingControllerIntegrationTest {
                 .andExpect(jsonPath("$.results.length()").value(limit))
                 .andExpect(header().string("X-Result-Count", String.valueOf(limit)));
     }
+
+    @Test
+    void testReverseGeocodingUnnamedBuildingsParameter() throws Exception {
+        double lat = 43.7384;
+        double lon = 7.4246;
+
+        // Default is 1
+        mockMvc.perform(get("/api/v1/reverse")
+                        .param("lat", String.valueOf(lat))
+                        .param("lon", String.valueOf(lon)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.query.unnamedBuildings").value(3));
+
+        // Explicit 0 disables nearby unnamed buildings in primary selection
+        mockMvc.perform(get("/api/v1/reverse")
+                        .param("lat", String.valueOf(lat))
+                        .param("lon", String.valueOf(lon))
+                        .param("unnamedBuildings", "0"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.query.unnamedBuildings").value(0));
+
+        // Values above max-unnamed-buildings (3) are capped
+        mockMvc.perform(get("/api/v1/reverse")
+                        .param("lat", String.valueOf(lat))
+                        .param("lon", String.valueOf(lon))
+                        .param("unnamedBuildings", "10"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.query.unnamedBuildings").value(5));
+
+        // Negative values are rejected
+        mockMvc.perform(get("/api/v1/reverse")
+                        .param("lat", String.valueOf(lat))
+                        .param("lon", String.valueOf(lon))
+                        .param("unnamedBuildings", "-1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Invalid unnamedBuildings. Must be a non-negative integer."));
+    }
 }

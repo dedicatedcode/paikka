@@ -168,18 +168,18 @@ class ImportServiceHistoryTest {
         ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
 
         List<POIResponse> old = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2011-01-01T00:00:00Z"), HistoryMode.SUMMARY);
+                epoch("2011-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
         assertFalse(old.isEmpty());
         assertEquals("Old Restaurant", old.getFirst().getDisplayName());
         assertEquals("2010-01-01T00:00:00Z", old.getFirst().getValidFrom());
 
         List<POIResponse> newer = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2013-01-01T00:00:00Z"), HistoryMode.SUMMARY);
+                epoch("2013-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
         assertFalse(newer.isEmpty());
         assertEquals("New Restaurant", newer.getFirst().getDisplayName());
 
         List<POIResponse> afterDeletion = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2016-01-01T00:00:00Z"), HistoryMode.NONE);
+                epoch("2016-01-01T00:00:00Z"), HistoryMode.NONE, 1);
         assertTrue(afterDeletion.stream().noneMatch(r -> "New Restaurant".equals(r.getDisplayName())));
 
         buildingService.closeDatabase();
@@ -192,14 +192,14 @@ class ImportServiceHistoryTest {
         ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
 
         List<POIResponse> full = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
-                null, HistoryMode.FULL);
+                null, HistoryMode.FULL, 1);
         POIResponse fullPoi = full.stream()
                 .filter(p -> "Papa No".equals(p.getDisplayName()))
                 .findFirst().orElseThrow();
         assertEquals(2, fullPoi.getHistory().size());
 
         List<POIResponse> merged = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
-                null, HistoryMode.MERGED);
+                null, HistoryMode.MERGED, 1);
         POIResponse mergedPoi = merged.stream()
                 .filter(p -> "Papa No".equals(p.getDisplayName()))
                 .findFirst().orElseThrow();

@@ -979,7 +979,7 @@ public class ImportService {
 
         for (int i = start; i < end; i += 2) {
             String k = strings[dense.getKeysVals(i)];
-            if (isPoiFastKey(k)) {
+            if (isPoiFastKey(k) && (!hasPoiType || !"building".equals(k))) {
                 rec.type = intern(k);
                 rec.subtype = intern(strings[dense.getKeysVals(i + 1)]);
                 hasPoiType = true;
@@ -6014,7 +6014,7 @@ public class ImportService {
             }
         }
 
-    private static class PoiIndexRec {
+    static class PoiIndexRec {
         byte kind;
         long id;
         double lat = Double.NaN;
@@ -6049,7 +6049,7 @@ public class ImportService {
         long[] innerRelations;
     }
 
-    private PoiIndexRec buildPoiIndexRecFromEntity(OsmEntity e) {
+    PoiIndexRec buildPoiIndexRecFromEntity(OsmEntity e) {
         PoiIndexRec rec = new PoiIndexRec();
         rec.type = "unknown";
         rec.subtype = "";
@@ -6061,7 +6061,7 @@ public class ImportService {
             OsmTag t = e.getTag(i);
             String k = t.getKey();
 
-            if (isPoiFastKey(k)) {
+            if (isPoiFastKey(k) && (!hasPoiType || !"building".equals(k))) {
                 rec.type = intern(t.getKey());
                 rec.subtype = intern(t.getValue());
                 hasPoiType = true;

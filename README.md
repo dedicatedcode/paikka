@@ -101,7 +101,7 @@ See [Historical Data (Point-in-Time History)](#historical-data-point-in-time-his
 
 ### Public API
 - `GET /api/v1/health` - Health check endpoint
-- `GET /api/v1/reverse?lat={lat}&lon={lon}[&lang={lang}][&limit={limit}][&date={date}][&history=none|summary|full|merged]` - Reverse geocoding, optionally as a point-in-time snapshot
+- `GET /api/v1/reverse?lat={lat}&lon={lon}[&lang={lang}][&limit={limit}][&unnamedBuildings={count}][&date={date}][&history=none|summary|full|merged]` - Reverse geocoding or querying a point-in-time snapshot
 - `GET /api/v1/geometry/{osmId}` - Retrieve geometry for OSM objects
 - `GET /api/v1/geometry/{dataVersion}/{osmId}[?date={date}]` - Retrieve current or historical boundary geometry
 
@@ -387,6 +387,9 @@ When running with Docker, you can configure the service using environment variab
 | `QUERY_HISTORY_MERGE_THRESHOLD_SECONDS` | States shorter than this are folded in `history=merged` | `60` |
 | `MAX_RESULTS` | Maximum number of results returned by API | `500` |
 | `DEFAULT_RESULTS` | Default number of results when not specified | `10` |
+| `DEFAULT_UNNAMED_BUILDINGS` | Default number of nearby unnamed buildings included in results | `3` |
+| `MAX_UNNAMED_BUILDINGS` | Maximum number of nearby unnamed buildings allowed per query | `5` |
+| `NEARBY_BUILDING_RADIUS_KM` | Maximum distance (km) for nearby unnamed buildings to be included | `0.05` |
 | `BASE_URL` | Base URL for the service (used in responses) | `http://localhost:8080` |
 | `POI_BLOCK_CACHE_MB` | RocksDB block cache for POI shards (native memory) | `768` |
 | `BUILDINGS_BLOCK_CACHE_MB` | RocksDB block cache for building shards (native memory) | `1024` |
@@ -564,6 +567,9 @@ paikka.import.history-node-move-threshold-meters=${HISTORY_NODE_MOVE_THRESHOLD_M
 # Query configuration
 paikka.query.max-results=${MAX_RESULTS:500}
 paikka.query.default-results=${DEFAULT_RESULTS:10}
+paikka.query.default-unnamed-buildings=${DEFAULT_UNNAMED_BUILDINGS:1}
+paikka.query.max-unnamed-buildings=${MAX_UNNAMED_BUILDINGS:3}
+paikka.query.nearby-building-radius-km=${NEARBY_BUILDING_RADIUS_KM:0.05}
 paikka.query.base-url=${BASE_URL:http://localhost:8080}
 paikka.query.history-enabled=${QUERY_HISTORY_ENABLED:true}
 paikka.query.history-default-mode=${QUERY_HISTORY_DEFAULT_MODE:none}
@@ -610,6 +616,9 @@ logging.level.root=${ROOT_LOG_LEVEL:WARN}
 | `paikka.query.history-merge-threshold-seconds` | States shorter than this are folded in `history=merged` | `60` |
 | `paikka.query.max-results` | Maximum number of results returned by API | `500` |
 | `paikka.query.default-results` | Default number of results when not specified | `10` |
+| `paikka.query.default-unnamed-buildings` | Default number of nearby unnamed buildings included in results | `1` |
+| `paikka.query.max-unnamed-buildings` | Maximum number of nearby unnamed buildings allowed per query | `3` |
+| `paikka.query.nearby-building-radius-km` | Maximum distance (km) for nearby unnamed buildings to be included | `0.05` |
 | `paikka.query.base-url` | Base URL for the service (used in responses) | `http://localhost:8080` |
 | `paikka.rocksdb.poi-block-cache-size-mb` | RocksDB block cache for POI shards (native memory) | `768` |
 | `paikka.rocksdb.buildings-block-cache-size-mb` | RocksDB block cache for building shards (native memory) | `1024` |

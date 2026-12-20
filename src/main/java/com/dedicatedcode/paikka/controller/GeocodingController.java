@@ -70,14 +70,20 @@ public class GeocodingController {
             @RequestParam(required = false) Double lon,
             @RequestParam(defaultValue = "en") String lang,
             @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Integer unnamedBuildings,
             @RequestParam(required = false) String date,
             @RequestParam(required = false) String history) {
         
         // Determine effective limit
         int effectiveLimit = (limit != null) ? Math.min(limit, config.getQueryConfiguration().getMaxResults()) : config.getQueryConfiguration().getDefaultResults();
+        int maxUnnamedBuildings = config.getQueryConfiguration().getMaxUnnamedBuildings();
+        int effectiveUnnamedBuildings = (unnamedBuildings != null)
+                ? Math.min(unnamedBuildings, maxUnnamedBuildings)
+                : Math.min(config.getQueryConfiguration().getDefaultUnnamedBuildings(), maxUnnamedBuildings);
+        effectiveUnnamedBuildings = Math.min(effectiveUnnamedBuildings, effectiveLimit);
         
-        logger.debug("Reverse geocoding request: lat={}, lon={}, lang={}, limit={}, date={}, history={}",
-                lat, lon, lang, effectiveLimit, date, history);
+        logger.debug("Reverse geocoding request: lat={}, lon={}, lang={}, limit={}, unnamedBuildings={}, date={}, history={}",
+                lat, lon, lang, effectiveLimit, effectiveUnnamedBuildings, date, history);
 
         if (lat == null || lon == null) {
             Map<String, Object> error = new HashMap<>();
@@ -111,6 +117,13 @@ public class GeocodingController {
             return ResponseEntity.badRequest().body(error);
         }
 
+        // Validate unnamedBuildings parameter
+        if (unnamedBuildings != null && unnamedBuildings < 0) {
+            Map<String, Object> error = new HashMap<>();
+            error.put("error", "Invalid unnamedBuildings. Must be a non-negative integer.");
+            return ResponseEntity.badRequest().body(error);
+        }
+
         Long epochSeconds;
         HistoryMode historyMode;
         try {
@@ -137,7 +150,7 @@ public class GeocodingController {
         }
 
         List<POIResponse> results = reverseGeocodingService.findNearbyPOIs(
-                lat, lon, lang, effectiveLimit, epochSeconds, historyMode);
+                lat, lon, lang, effectiveLimit, epochSeconds, historyMode, effectiveUnnamedBuildings);
         
         Map<String, Object> response = new HashMap<>();
         response.put("results", results);
@@ -147,6 +160,7 @@ public class GeocodingController {
         query.put("lon", lon);
         query.put("lang", lang);
         query.put("limit", effectiveLimit);
+        query.put("unnamedBuildings", effectiveUnnamedBuildings);
         if (epochSeconds != null) {
             query.put("date", HistoryDateParser.formatEpochSeconds(epochSeconds));
         }
