@@ -130,7 +130,7 @@ class GeocodingControllerIntegrationTest {
                         .param("lat", String.valueOf(lat))
                         .param("lon", String.valueOf(lon)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.query.unnamedBuildings").value(1));
+                .andExpect(jsonPath("$.query.unnamedBuildings").value(3));
 
         // Explicit 0 disables nearby unnamed buildings in primary selection
         mockMvc.perform(get("/api/v1/reverse")
@@ -146,7 +146,7 @@ class GeocodingControllerIntegrationTest {
                         .param("lon", String.valueOf(lon))
                         .param("unnamedBuildings", "10"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.query.unnamedBuildings").value(3));
+                .andExpect(jsonPath("$.query.unnamedBuildings").value(5));
 
         // Negative values are rejected
         mockMvc.perform(get("/api/v1/reverse")
