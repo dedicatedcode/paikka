@@ -268,6 +268,21 @@ public class PaikkaConfiguration {
         private int defaultResults = 10;
 
         /**
+         * Default number of unnamed buildings within nearby-building-radius-km to include in results.
+         */
+        private int defaultUnnamedBuildings = 3;
+
+        /**
+         * Maximum number of unnamed buildings within nearby-building-radius-km allowed per query.
+         */
+        private int maxUnnamedBuildings = 5;
+
+        /**
+         * Maximum distance in kilometers for unnamed buildings to be included alongside named/addressed POIs.
+         */
+        private double nearbyBuildingRadiusKm = 0.05;
+
+        /**
          * Base URL for the application, used for generating absolute URLs in responses.
          */
         private String baseUrl = "http://localhost:8080";
@@ -322,6 +337,30 @@ public class PaikkaConfiguration {
 
         public void setDefaultResults(int defaultResults) {
             this.defaultResults = Math.max(1, defaultResults);
+        }
+
+        public int getDefaultUnnamedBuildings() {
+            return defaultUnnamedBuildings;
+        }
+
+        public void setDefaultUnnamedBuildings(int defaultUnnamedBuildings) {
+            this.defaultUnnamedBuildings = Math.max(0, defaultUnnamedBuildings);
+        }
+
+        public int getMaxUnnamedBuildings() {
+            return maxUnnamedBuildings;
+        }
+
+        public void setMaxUnnamedBuildings(int maxUnnamedBuildings) {
+            this.maxUnnamedBuildings = Math.max(0, maxUnnamedBuildings);
+        }
+
+        public double getNearbyBuildingRadiusKm() {
+            return nearbyBuildingRadiusKm;
+        }
+
+        public void setNearbyBuildingRadiusKm(double nearbyBuildingRadiusKm) {
+            this.nearbyBuildingRadiusKm = Math.max(0.0, nearbyBuildingRadiusKm);
         }
 
         public String getBaseUrl() {

@@ -159,10 +159,11 @@ public class ReverseGeocodingService {
     }
 
     public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit,
-                                            Long epochSeconds, HistoryMode historyMode) {
+                                            Long epochSeconds, HistoryMode historyMode,
+                                            int maxUnnamedBuildings) {
         HistoryMode mode = historyMode == null ? HistoryMode.NONE : historyMode;
-        logger.debug("Finding nearby POIs for lat={}, lon={}, lang={}, limit={}, date={}, history={}",
-                lat, lon, lang, limit, epochSeconds, mode);
+        logger.debug("Finding nearby POIs for lat={}, lon={}, lang={}, limit={}, unnamedBuildings={}, date={}, history={}",
+                lat, lon, lang, limit, maxUnnamedBuildings, epochSeconds, mode);
 
         long requestStart = System.nanoTime();
         long poiLoadNanos;
@@ -223,9 +224,11 @@ public class ReverseGeocodingService {
             poiLoadNanos = System.nanoTime() - poiLoadStart;
             searchedShardCount = searchedShards.size();
 
-            // Select the closest POIs up to the limit, preferring named/addressed results.
+            // Select the closest POIs up to the limit, preferring named/addressed results
+            // while allowing nearby unnamed buildings within the configured radius.
             List<POIWithDistance> candidates = dedupeByEntity(findCandidatesWithinRadius(allPOIs, lat, lon));
-            List<POIData> closestPOIs = selectPOIs(candidates, limit);
+            List<POIData> closestPOIs = selectPOIs(candidates, limit, maxUnnamedBuildings,
+                    config.getQueryConfiguration().getNearbyBuildingRadiusKm());
 
             // Convert POIs to response format and enhance with building info if needed
             List<POIResponse> results = new ArrayList<>();
@@ -473,17 +476,30 @@ public class ReverseGeocodingService {
     /**
      * Selects the results for a response. Named and addressed POIs are preferred over
      * anonymous POIs so that a cluster of unnamed objects (for example several charging
-     * stations at a parking lot) cannot crowd out meaningful places. Anonymous POIs are
-     * still used to fill the response when there are not enough named/addressed candidates.
+     * stations at a parking lot) cannot crowd out meaningful places. Up to
+     * {@code maxUnnamedBuildings} unnamed buildings within {@code nearbyBuildingRadiusKm}
+     * remain eligible in distance order so queries directly at or next to an unnamed
+     * building still return it. Other anonymous POIs are used to fill the response only
+     * when there are not enough eligible candidates.
      */
-    static List<POIData> selectPOIs(List<POIWithDistance> candidates, int limit) {
+    static List<POIData> selectPOIs(List<POIWithDistance> candidates, int limit,
+                                    int maxUnnamedBuildings, double nearbyBuildingRadiusKm) {
         List<POIData> selected = new ArrayList<>(limit);
         Set<POIData> selectedPois = Collections.newSetFromMap(new IdentityHashMap<>());
+        int unnamedBuildingsSelected = 0;
 
         for (POIWithDistance candidate : candidates) {
             if (selected.size() >= limit) break;
-            if (isMeaningful(candidate.poi()) && selectedPois.add(candidate.poi())) {
-                selected.add(candidate.poi());
+            POIData poi = candidate.poi();
+            if (isMeaningful(poi)) {
+                if (selectedPois.add(poi)) {
+                    selected.add(poi);
+                }
+            } else if (unnamedBuildingsSelected < maxUnnamedBuildings
+                    && isUnnamedNearbyBuilding(candidate, nearbyBuildingRadiusKm)
+                    && selectedPois.add(poi)) {
+                selected.add(poi);
+                unnamedBuildingsSelected++;
             }
         }
 
@@ -497,6 +513,10 @@ public class ReverseGeocodingService {
         }
 
         return selected;
+    }
+
+    static boolean isUnnamedNearbyBuilding(POIWithDistance candidate, double maxRadiusKm) {
+        return "building".equals(candidate.poi().type()) && candidate.distance() <= maxRadiusKm;
     }
 
     static boolean isMeaningful(POIData poi) {
