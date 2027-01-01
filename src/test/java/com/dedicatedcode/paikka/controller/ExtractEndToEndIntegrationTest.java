@@ -233,6 +233,44 @@ class ExtractEndToEndIntegrationTest {
         assertThat(secondSync.downloadedRegions()).isEmpty();
         assertThat(secondSync.skippedRegions()).containsExactly(monacoOsmId);
 
+        // 7b. Verify admin extracts management UI (/admin/extracts)
+        // Unauthenticated request redirects to /login
+        HttpResponse<String> unauthAdmin = sendGet(baseUrl + "/admin/extracts");
+        assertThat(unauthAdmin.statusCode()).isEqualTo(302);
+
+        // Authenticated admin request lists Monaco and its size
+        HttpResponse<String> adminPage = httpClient.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(baseUrl + "/admin/extracts"))
+                        .header("X-Admin-Token", "test")
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(adminPage.statusCode()).isEqualTo(200);
+        assertThat(adminPage.body()).contains("Regional Extracts", "Monaco", String.valueOf(monacoOsmId), "20260310-051652");
+
+        // Admin delete removes Monaco from cache; admin trigger re-queues via ISO alias
+        HttpResponse<String> deleteResp = httpClient.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(baseUrl + "/admin/extracts/" + catalog.dataVersion() + "/" + monacoOsmId))
+                        .header("X-Admin-Token", "test")
+                        .DELETE()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(deleteResp.statusCode()).isEqualTo(200);
+        assertThat(cacheManager.getManifest(catalog.dataVersion(), monacoOsmId)).isEmpty();
+
+        HttpResponse<String> adminTrigger = httpClient.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(baseUrl + "/admin/extracts/trigger"))
+                        .header("X-Admin-Token", "test")
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .POST(HttpRequest.BodyPublishers.ofString("regionId=MC"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(adminTrigger.statusCode()).isEqualTo(200);
+        assertThat(adminTrigger.body()).contains("Monaco");
+
         // 8. Consumer Paikka queries the downloaded extract
         PaikkaConfiguration consumerConfig = newConsumerConfig(consumerDataDir);
         DataStoreManager consumerStores = new DataStoreManager(consumerConfig, objectMapper);

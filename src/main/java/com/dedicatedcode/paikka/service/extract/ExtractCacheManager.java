@@ -67,6 +67,7 @@ public class ExtractCacheManager {
     private final long maxCacheBytes;
     private final ObjectMapper objectMapper;
     private final Map<CacheKey, Long> lastAccessNanos = new ConcurrentHashMap<>();
+    private final Map<CacheKey, Long> lastAccessEpochMillis = new ConcurrentHashMap<>();
     private final Map<CacheKey, ExtractManifest> manifestIndex = new ConcurrentHashMap<>();
     private final Object evictionLock = new Object();
 
@@ -115,9 +116,10 @@ public class ExtractCacheManager {
                         if (Files.isRegularFile(manifestFile)) {
                             try {
                                 ExtractManifest manifest = objectMapper.readValue(manifestFile.toFile(), ExtractManifest.class);
-                                long mtime = Files.getLastModifiedTime(file).toMillis() * 1_000_000L;
+                                long mtimeMillis = Files.getLastModifiedTime(file).toMillis();
                                 CacheKey key = new CacheKey(version, osmId);
-                                lastAccessNanos.put(key, mtime);
+                                lastAccessNanos.put(key, mtimeMillis * 1_000_000L);
+                                lastAccessEpochMillis.put(key, mtimeMillis);
                                 manifestIndex.put(key, manifest);
                             } catch (IOException e) {
                                 logger.warn("Removing corrupt cached extract manifest {}: {}", manifestFile, e.getMessage());
@@ -142,6 +144,7 @@ public class ExtractCacheManager {
         if (!Files.isRegularFile(manifestFile) || !Files.isRegularFile(archiveFile)) {
             manifestIndex.remove(key);
             lastAccessNanos.remove(key);
+            lastAccessEpochMillis.remove(key);
             return Optional.empty();
         }
         ExtractManifest indexed = manifestIndex.get(key);
@@ -172,10 +175,84 @@ public class ExtractCacheManager {
             } else {
                 manifestIndex.remove(entry.getKey());
                 lastAccessNanos.remove(entry.getKey());
+                lastAccessEpochMillis.remove(entry.getKey());
             }
         }
         results.sort(Comparator.comparingLong(ExtractManifest::osmId));
         return List.copyOf(results);
+    }
+
+    public List<CachedEntryInfo> listAllCachedEntries() {
+        List<CachedEntryInfo> results = new ArrayList<>();
+        for (Map.Entry<CacheKey, ExtractManifest> entry : manifestIndex.entrySet()) {
+            CacheKey key = entry.getKey();
+            Path archiveFile = archivePath(key.dataVersion(), key.osmId());
+            if (Files.isRegularFile(archiveFile)) {
+                long lastAccess = lastAccessEpochMillis.getOrDefault(key, 0L);
+                results.add(new CachedEntryInfo(key.dataVersion(), entry.getValue(), lastAccess));
+            } else {
+                manifestIndex.remove(key);
+                lastAccessNanos.remove(key);
+                lastAccessEpochMillis.remove(key);
+            }
+        }
+        results.sort(Comparator
+                .comparing(CachedEntryInfo::dataVersion, Comparator.reverseOrder())
+                .thenComparing(e -> e.manifest().regionName() != null ? e.manifest().regionName() : "", String.CASE_INSENSITIVE_ORDER)
+                .thenComparingLong(e -> e.manifest().osmId()));
+        return List.copyOf(results);
+    }
+
+    public boolean deleteExtract(String dataVersion, long osmId) {
+        validateOsmId(osmId);
+        CacheKey key = new CacheKey(dataVersion, osmId);
+        synchronized (evictionLock) {
+            Path archive = archivePath(dataVersion, osmId);
+            Path manifest = manifestPath(dataVersion, osmId);
+            boolean existed = Files.exists(archive) || Files.exists(manifest) || manifestIndex.containsKey(key);
+            try {
+                Files.deleteIfExists(manifest);
+                Files.deleteIfExists(archive);
+            } catch (IOException e) {
+                logger.warn("Failed to delete cached extract {}/{}: {}", dataVersion, osmId, e.getMessage());
+                return false;
+            }
+            manifestIndex.remove(key);
+            lastAccessNanos.remove(key);
+            lastAccessEpochMillis.remove(key);
+            if (existed) {
+                logger.info("Deleted cached extract {}/{}", dataVersion, osmId);
+            }
+            return existed;
+        }
+    }
+
+    public int purgeAll() {
+        synchronized (evictionLock) {
+            int removed = manifestIndex.size();
+            if (Files.isDirectory(cacheRoot)) {
+                try (Stream<Path> dirs = Files.list(cacheRoot)) {
+                    for (Path dir : dirs.toList()) {
+                        String name = dir.getFileName().toString();
+                        if (!Files.isDirectory(dir) || name.startsWith(".")) {
+                            continue;
+                        }
+                        deleteRecursively(dir);
+                    }
+                } catch (IOException e) {
+                    logger.warn("Failed to purge extract cache directories: {}", e.getMessage());
+                }
+            }
+            lastAccessNanos.clear();
+            lastAccessEpochMillis.clear();
+            manifestIndex.clear();
+            logger.info("Purged all cached extracts ({} entries)", removed);
+            return removed;
+        }
+    }
+
+    public long getMaxCacheBytes() {
+        return maxCacheBytes;
     }
 
     public Optional<Path> getArchivePath(String dataVersion, long osmId) {
@@ -216,6 +293,7 @@ public class ExtractCacheManager {
             moveAtomically(tempManifest, targetManifest);
             CacheKey key = new CacheKey(dataVersion, osmId);
             lastAccessNanos.put(key, System.nanoTime());
+            lastAccessEpochMillis.put(key, System.currentTimeMillis());
             manifestIndex.put(key, manifest);
             evictIfNeeded(key);
         }
@@ -239,6 +317,7 @@ public class ExtractCacheManager {
                         logger.info("Purging stale extract cache directory for version {}", name);
                         deleteRecursively(dir);
                         lastAccessNanos.keySet().removeIf(k -> k.dataVersion().equals(name));
+                        lastAccessEpochMillis.keySet().removeIf(k -> k.dataVersion().equals(name));
                         manifestIndex.keySet().removeIf(k -> k.dataVersion().equals(name));
                     }
                 }
@@ -267,6 +346,7 @@ public class ExtractCacheManager {
                     Files.deleteIfExists(entry.manifestFile());
                     Files.deleteIfExists(entry.archiveFile());
                     lastAccessNanos.remove(entry.key());
+                    lastAccessEpochMillis.remove(entry.key());
                     manifestIndex.remove(entry.key());
                     totalBytes -= entry.sizeBytes();
                     logger.info("Evicted cached extract {}/{} ({} bytes) to stay within {} GB limit",
@@ -337,7 +417,9 @@ public class ExtractCacheManager {
     }
 
     private void touch(String dataVersion, long osmId) {
-        lastAccessNanos.put(new CacheKey(dataVersion, osmId), System.nanoTime());
+        CacheKey key = new CacheKey(dataVersion, osmId);
+        lastAccessNanos.put(key, System.nanoTime());
+        lastAccessEpochMillis.put(key, System.currentTimeMillis());
     }
 
     private Path versionDir(String dataVersion) {
@@ -384,6 +466,9 @@ public class ExtractCacheManager {
     }
 
     public record CacheKey(String dataVersion, long osmId) {
+    }
+
+    public record CachedEntryInfo(String dataVersion, ExtractManifest manifest, long lastAccessEpochMillis) {
     }
 
     private record DiskEntry(CacheKey key, Path archiveFile, Path manifestFile, long sizeBytes, long lastAccessNanos) {

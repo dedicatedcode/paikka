@@ -84,6 +84,14 @@ class ExtractCacheManagerTest {
                 .extracting(ExtractManifest::osmId)
                 .containsExactly(1001L, 1003L);
         assertThat(manager.getCurrentCacheBytes()).isEqualTo(2000L);
+
+        // Single delete & purgeAll
+        assertThat(manager.deleteExtract("v1", 1001L)).isTrue();
+        assertThat(manager.deleteExtract("v1", 1001L)).isFalse();
+        assertThat(manager.listAllCachedEntries()).hasSize(1);
+        assertThat(manager.purgeAll()).isEqualTo(1);
+        assertThat(manager.listAllCachedEntries()).isEmpty();
+        assertThat(manager.getCurrentCacheBytes()).isEqualTo(0L);
     }
 
     private void commitDummy(ExtractCacheManager manager, String version, long osmId, String name, int bytes) throws Exception {

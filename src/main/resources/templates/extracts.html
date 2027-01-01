@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Paikka Regional Extracts</title>
+    <link rel="stylesheet" th:href="@{/css/dark-theme.css}">
+    <link rel="stylesheet" th:href="@{/css/main.css}">
+    <script th:src="@{/js/vendor/htmx.min.js}"></script>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <nav class="admin-nav">
+                <a href="/admin/stats">API Statistics</a>
+                <a href="/admin/map">Query Map</a>
+                <a href="/admin/extracts" class="active">Regional Extracts</a>
+            </nav>
+            <h1>Regional Extracts</h1>
+            <div>
+                <p>Monitor build queue, cached regional packs, and disk budget</p>
+            </div>
+        </div>
+
+        <div th:fragment="panel"
+             id="extracts-panel"
+             th:attr="hx-get=${extractsEnabled} ? '/admin/extracts/panel' : null, hx-trigger=${extractsEnabled} ? 'every 5s' : null, hx-swap=${extractsEnabled} ? 'outerHTML' : null">
+
+            <div th:if="${flashMessage != null}" class="alert-banner alert-info" th:text="${flashMessage}"></div>
+            <div th:if="${flashError != null}" class="alert-banner alert-error" th:text="${flashError}"></div>
+
+            <div th:if="${!extractsEnabled}" class="section-block">
+                <div class="empty-state">
+                    Regional extract serving is currently disabled. Start PAIKKA with <code>EXTRACTS_ENABLED=true</code> to enable on-the-fly extract builds and management.
+                </div>
+            </div>
+
+            <div th:if="${extractsEnabled}">
+                <div class="controls">
+                    <form hx-post="/admin/extracts/trigger"
+                          hx-target="#extracts-panel"
+                          hx-swap="outerHTML"
+                          class="inline-form">
+                        <label for="regionId">Pre-build Region</label>
+                        <input type="text"
+                               id="regionId"
+                               name="regionId"
+                               placeholder="OSM ID or ISO code (e.g. DE, 62422)"
+                               required>
+                        <button class="btn btn-default" type="submit">Queue Build</button>
+                    </form>
+
+                    <div class="controls-spacer"></div>
+
+                    <button class="btn btn-default"
+                            type="button"
+                            hx-get="/admin/extracts/panel"
+                            hx-target="#extracts-panel"
+                            hx-swap="outerHTML">Refresh</button>
+
+                    <button class="btn btn-danger"
+                            type="button"
+                            hx-post="/admin/extracts/purge"
+                            hx-target="#extracts-panel"
+                            hx-swap="outerHTML"
+                            hx-confirm="Delete all cached extracts from disk?">Purge Cache</button>
+                </div>
+
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <h3>Active Dataset</h3>
+                        <div class="metric-big" th:text="${dataVersion}">unknown</div>
+                        <div class="metric-sub" th:if="${catalogLoaded}">
+                            <span th:text="${totalRegionCount}">0</span> regions
+                            (<span th:text="${atomicRegionCount}">0</span> atomic,
+                            <span th:text="${aggregateRegionCount}">0</span> aggregate countries)
+                        </div>
+                        <div class="metric-sub text-error" th:if="${!catalogLoaded}">
+                            extract_catalog.json missing
+                        </div>
+                    </div>
+
+                    <div class="stat-card">
+                        <h3>Extract Cache</h3>
+                        <div class="metric-big">
+                            <span th:text="${usedSizeFormatted}">0 B</span>
+                            <span class="metric-muted">/ <span th:text="${maxSizeFormatted}">20 GB</span></span>
+                        </div>
+                        <div class="progress-bar">
+                            <div class="progress-fill" th:style="'width: ' + ${usagePercent} + '%'"></div>
+                        </div>
+                        <div class="metric-sub">
+                            <span th:text="${#lists.size(cachedRows)}">0</span> cached pack(s) &middot;
+                            <span th:text="${chunkSizeMb}">64</span> MB chunks &middot;
+                            <span th:text="${cacheDir}">/extract-cache</span>
+                        </div>
+                    </div>
+
+                    <div class="stat-card">
+                        <h3>Build Queue</h3>
+                        <div class="metric-big">
+                            <span th:text="${#lists.size(queueRows)}">0</span>
+                            <span class="metric-muted">/ <span th:text="${maxQueueSize}">32</span></span>
+                        </div>
+                        <div class="metric-sub">
+                            <span th:text="${#lists.size(failureRows)}">0</span> recent failure(s) &middot;
+                            public limit <span th:text="${buildsPerIpPerHour}">60</span>/IP/hr
+                        </div>
+                    </div>
+                </div>
+
+                <div class="section-block">
+                    <div class="section-header">
+                        <h2>Build Queue</h2>
+                        <span class="metric-sub">Auto-refreshes every 5 seconds</span>
+                    </div>
+
+                    <div th:if="${#lists.isEmpty(queueRows) and #lists.isEmpty(failureRows)}" class="empty-state">
+                        No active or queued extract builds.
+                    </div>
+
+                    <table th:if="${!#lists.isEmpty(queueRows) or !#lists.isEmpty(failureRows)}" class="stats-table">
+                        <thead>
+                            <tr>
+                                <th>Pos</th>
+                                <th>OSM ID</th>
+                                <th>Region</th>
+                                <th>Country</th>
+                                <th>Level</th>
+                                <th>Status</th>
+                                <th>Enqueued</th>
+                                <th>Started / Details</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr th:each="job : ${queueRows}">
+                                <td class="metric" th:text="${job.position}">0</td>
+                                <td class="metric" th:text="${job.osmId}">0</td>
+                                <td th:text="${job.regionName}">Region</td>
+                                <td th:text="${job.countryCode != null ? job.countryCode : '-'}">-</td>
+                                <td class="metric" th:text="${job.adminLevel}">4</td>
+                                <td>
+                                    <span class="status-badge"
+                                          th:classappend="${'status-' + job.status}"
+                                          th:text="${job.status}">queued</span>
+                                </td>
+                                <td th:text="${job.enqueuedAt}">-</td>
+                                <td th:text="${job.startedAt}">-</td>
+                            </tr>
+                            <tr th:each="fail : ${failureRows}">
+                                <td class="metric">-</td>
+                                <td class="metric" th:text="${fail.osmId}">0</td>
+                                <td th:text="${fail.regionName}">Region</td>
+                                <td th:text="${fail.countryCode != null ? fail.countryCode : '-'}">-</td>
+                                <td class="metric" th:text="${fail.adminLevel}">4</td>
+                                <td><span class="status-badge status-failed">failed</span></td>
+                                <td th:text="${fail.enqueuedAt}">-</td>
+                                <td class="text-error" th:text="${fail.error}">Error</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="section-block">
+                    <div class="section-header">
+                        <h2>Cached Extracts</h2>
+                        <span class="metric-sub">Automatically purged when a new dataVersion is loaded</span>
+                    </div>
+
+                    <div th:if="${#lists.isEmpty(cachedRows)}" class="empty-state">
+                        No extracts cached on disk yet.
+                    </div>
+
+                    <table th:if="${!#lists.isEmpty(cachedRows)}" class="stats-table">
+                        <thead>
+                            <tr>
+                                <th>OSM ID</th>
+                                <th>Region</th>
+                                <th>Country</th>
+                                <th>Level</th>
+                                <th class="metric">Size</th>
+                                <th class="metric">Chunks</th>
+                                <th>History</th>
+                                <th>Created</th>
+                                <th>Last Accessed</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr th:each="row : ${cachedRows}">
+                                <td class="metric" th:text="${row.osmId}">0</td>
+                                <td>
+                                    <span th:text="${row.regionName}">Region</span>
+                                    <span th:if="${row.stale}" class="status-badge status-failed">stale</span>
+                                </td>
+                                <td th:text="${row.countryCode != null ? row.countryCode : '-'}">-</td>
+                                <td class="metric" th:text="${row.adminLevel}">4</td>
+                                <td class="metric" th:text="${row.sizeFormatted}">0 MB</td>
+                                <td class="metric" th:text="${row.partCount}">1</td>
+                                <td th:text="${row.historyEnabled ? 'Yes' : 'No'}">No</td>
+                                <td th:text="${row.createdAt}">-</td>
+                                <td th:text="${row.lastAccessed}">-</td>
+                                <td>
+                                    <button class="btn btn-danger btn-small"
+                                            type="button"
+                                            th:attr="hx-delete=@{/admin/extracts/{v}/{id}(v=${row.dataVersion}, id=${row.osmId})}"
+                                            hx-target="#extracts-panel"
+                                            hx-swap="outerHTML"
+                                            hx-confirm="Delete this cached extract?">Delete</button>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

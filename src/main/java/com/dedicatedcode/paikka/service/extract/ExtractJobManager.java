@@ -23,6 +23,7 @@ import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractManifest;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionInfo;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,8 +32,11 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
@@ -49,7 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ExtractJobManager {
 
     private static final Logger logger = LoggerFactory.getLogger(ExtractJobManager.class);
-    private static final long FAILURE_TTL_MILLIS = Duration.ofMinutes(1).toMillis();
+    private static final long FAILURE_TTL_MILLIS = Duration.ofMinutes(5).toMillis();
 
     private final PaikkaConfiguration config;
     private final ExtractCacheManager cacheManager;
@@ -84,6 +88,14 @@ public class ExtractJobManager {
         dataStoreManager.addReloadListener(this::onDataReloaded);
     }
 
+    @PostConstruct
+    public void init() {
+        String currentVersion = metadataService.getDataVersion();
+        if (!"unknown".equals(currentVersion)) {
+            cacheManager.purgeExceptVersion(currentVersion);
+        }
+    }
+
     private void onDataReloaded() {
         String currentVersion = metadataService.getDataVersion();
         synchronized (queueLock) {
@@ -111,7 +123,66 @@ public class ExtractJobManager {
         }
     }
 
+    public List<AdminJobView> listActiveJobs() {
+        synchronized (queueLock) {
+            List<AdminJobView> result = new ArrayList<>(activeJobs.size());
+            int pos = 0;
+            for (Map.Entry<JobKey, JobState> entry : activeJobs.entrySet()) {
+                JobKey key = entry.getKey();
+                JobState state = entry.getValue();
+                result.add(new AdminJobView(
+                        key.dataVersion(),
+                        key.osmId(),
+                        state.regionName,
+                        state.countryCode,
+                        state.adminLevel,
+                        state.status,
+                        pos++,
+                        state.enqueuedAt,
+                        state.startedAt,
+                        null
+                ));
+            }
+            return List.copyOf(result);
+        }
+    }
+
+    public List<AdminJobView> listRecentFailures() {
+        synchronized (queueLock) {
+            pruneExpiredFailures();
+            List<AdminJobView> result = new ArrayList<>(recentFailures.size());
+            for (Map.Entry<JobKey, FailedJob> entry : recentFailures.entrySet()) {
+                JobKey key = entry.getKey();
+                FailedJob failed = entry.getValue();
+                result.add(new AdminJobView(
+                        key.dataVersion(),
+                        key.osmId(),
+                        failed.regionName,
+                        failed.countryCode,
+                        failed.adminLevel,
+                        Status.FAILED,
+                        null,
+                        failed.failedAt,
+                        null,
+                        failed.message
+                ));
+            }
+            return List.copyOf(result);
+        }
+    }
+
     public TriggerResult triggerBuild(String dataVersion, RegionInfo region, String clientIp) {
+        return triggerBuildInternal(dataVersion, region, clientIp, true);
+    }
+
+    public TriggerResult triggerAdminBuild(String dataVersion, RegionInfo region) {
+        return triggerBuildInternal(dataVersion, region, null, false);
+    }
+
+    private TriggerResult triggerBuildInternal(String dataVersion,
+                                               RegionInfo region,
+                                               String clientIp,
+                                               boolean enforceRateLimit) {
         long osmId = region.osmId();
         Optional<ExtractManifest> cached = cacheManager.getManifest(dataVersion, osmId);
         if (cached.isPresent()) {
@@ -137,12 +208,18 @@ public class ExtractJobManager {
                 return TriggerResult.queueFull();
             }
 
-            if (!consumeRateLimit(clientIp)) {
+            if (enforceRateLimit && !consumeRateLimit(clientIp)) {
                 return TriggerResult.rateLimited();
             }
 
             recentFailures.remove(key);
-            JobState jobState = new JobState(Status.QUEUED);
+            JobState jobState = new JobState(
+                    Status.QUEUED,
+                    region.name(),
+                    region.countryCode(),
+                    region.adminLevel(),
+                    Instant.now()
+            );
             activeJobs.put(key, jobState);
             int position = queuePosition(key);
 
@@ -157,6 +234,7 @@ public class ExtractJobManager {
                 return;
             }
             jobState.status = Status.BUILDING;
+            jobState.startedAt = Instant.now();
         }
 
         try {
@@ -174,8 +252,14 @@ public class ExtractJobManager {
             logger.error("Extract job {}/{} failed: {}", key.dataVersion(), key.osmId(), e.getMessage(), e);
             synchronized (queueLock) {
                 activeJobs.remove(key, jobState);
-                recentFailures.put(key, new FailedJob(e.getMessage() != null ? e.getMessage() : "Extract build failed",
-                        System.currentTimeMillis() + FAILURE_TTL_MILLIS));
+                recentFailures.put(key, new FailedJob(
+                        region.name(),
+                        region.countryCode(),
+                        region.adminLevel(),
+                        e.getMessage() != null ? e.getMessage() : "Extract build failed",
+                        Instant.now(),
+                        System.currentTimeMillis() + FAILURE_TTL_MILLIS
+                ));
             }
         }
     }
@@ -208,7 +292,12 @@ public class ExtractJobManager {
 
     private void pruneExpiredFailures() {
         long now = System.currentTimeMillis();
-        recentFailures.entrySet().removeIf(jobKeyFailedJobEntry -> jobKeyFailedJobEntry.getValue().expiresAtMillis <= now);
+        Iterator<Map.Entry<JobKey, FailedJob>> it = recentFailures.entrySet().iterator();
+        while (it.hasNext()) {
+            if (it.next().getValue().expiresAtMillis <= now) {
+                it.remove();
+            }
+        }
     }
 
     @PreDestroy
@@ -230,6 +319,20 @@ public class ExtractJobManager {
     }
 
     public record JobSnapshot(Status status, Integer queuePosition, String error) {
+    }
+
+    public record AdminJobView(
+            String dataVersion,
+            long osmId,
+            String regionName,
+            String countryCode,
+            int adminLevel,
+            Status status,
+            Integer queuePosition,
+            Instant enqueuedAt,
+            Instant startedAt,
+            String error
+    ) {
     }
 
     public record TriggerResult(TriggerOutcome outcome,
@@ -258,12 +361,28 @@ public class ExtractJobManager {
 
     private static final class JobState {
         private volatile Status status;
+        private final String regionName;
+        private final String countryCode;
+        private final int adminLevel;
+        private final Instant enqueuedAt;
+        private volatile Instant startedAt;
 
-        private JobState(Status status) {
+        private JobState(Status status, String regionName, String countryCode, int adminLevel, Instant enqueuedAt) {
             this.status = status;
+            this.regionName = regionName;
+            this.countryCode = countryCode;
+            this.adminLevel = adminLevel;
+            this.enqueuedAt = enqueuedAt;
         }
     }
 
-    private record FailedJob(String message, long expiresAtMillis) {
+    private record FailedJob(
+            String regionName,
+            String countryCode,
+            int adminLevel,
+            String message,
+            Instant failedAt,
+            long expiresAtMillis
+    ) {
     }
 }
