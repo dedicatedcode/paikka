@@ -23,23 +23,15 @@ import com.dedicatedcode.paikka.flatbuffers.Boundary;
 import com.dedicatedcode.paikka.flatbuffers.BoundaryVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
-import org.rocksdb.BlockBasedTableConfig;
-import org.rocksdb.BloomFilter;
-import org.rocksdb.Cache;
-import org.rocksdb.Filter;
-import org.rocksdb.LRUCache;
-import org.rocksdb.Options;
-import org.rocksdb.RocksDB;
-import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -51,55 +43,19 @@ import java.util.List;
 public class BoundaryService {
     
     private static final Logger logger = LoggerFactory.getLogger(BoundaryService.class);
-    private static final long MEGABYTE = 1024L * 1024L;
-    private static final long BLOCK_SIZE = 64L * 1024L;
 
-    private final PaikkaConfiguration config;
-    private RocksDB boundariesDb;
-    private Options boundariesOptions;
-    private Cache blockCache;
-    private Filter filterPolicy;
-    
-    public BoundaryService(PaikkaConfiguration config) {
-        this.config = config;
-        initializeRocksDB();
+    private final DataStoreManager dataStoreManager;
+    private final boolean ownsDataStoreManager;
+
+    @Autowired
+    public BoundaryService(DataStoreManager dataStoreManager) {
+        this.dataStoreManager = dataStoreManager;
+        this.ownsDataStoreManager = false;
     }
-    
-    private void initializeRocksDB() {
-        if (boundariesDb != null) {
-            return; // Already initialized
-        }
-        
-        try {
-            RocksDB.loadLibrary();
-            Path boundariesDbPath = Paths.get(config.getDataDir(), "boundaries");
-            
-            // Check if the database directory exists
-            if (!boundariesDbPath.toFile().exists()) {
-                logger.warn("Boundaries database not found at: {}", boundariesDbPath);
-                return;
-            }
 
-            long cacheSize = config.getRocksDbConfiguration().getBoundariesBlockCacheSizeMb() * MEGABYTE;
-            this.blockCache = new LRUCache(cacheSize);
-            this.filterPolicy = new BloomFilter(10, false);
-            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
-                    .setBlockCache(blockCache)
-                    .setFilterPolicy(filterPolicy)
-                    .setBlockSize(BLOCK_SIZE)
-                    .setCacheIndexAndFilterBlocks(true)
-                    .setPinL0FilterAndIndexBlocksInCache(true)
-                    .setWholeKeyFiltering(true);
-            this.boundariesOptions = new Options()
-                    .setCreateIfMissing(false)
-                    .setTableFormatConfig(tableConfig)
-                    .setMaxOpenFiles(-1);
-            this.boundariesDb = RocksDB.openReadOnly(boundariesOptions, boundariesDbPath.toString());
-            logger.info("Successfully initialized RocksDB for boundaries (block cache: {} MB)", cacheSize / MEGABYTE);
-        } catch (Exception e) {
-            logger.warn("Failed to initialize RocksDB for boundaries: {}", e.getMessage());
-            closeResources();
-        }
+    public BoundaryService(PaikkaConfiguration config) {
+        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
+        this.ownsDataStoreManager = true;
     }
     
     /**
@@ -108,55 +64,33 @@ public class BoundaryService {
      */
     public synchronized void reloadDatabase() {
         logger.info("Reloading boundaries database...");
-        closeResources();
-        initializeRocksDB();
-        
-        if (boundariesDb != null) {
-            logger.info("Boundaries database reloaded successfully");
-        } else {
-            logger.warn("Boundaries database reload completed but database is not available");
-        }
+        dataStoreManager.reload();
     }
 
     @PreDestroy
     public synchronized void closeDatabase() {
-        closeResources();
+        if (ownsDataStoreManager) {
+            dataStoreManager.close();
+        }
     }
 
-    private void closeResources() {
-        if (boundariesDb != null) {
-            try {
-                boundariesDb.close();
-                logger.info("Closed existing boundaries database connection");
-            } catch (Exception e) {
-                logger.warn("Error closing existing boundaries database: {}", e.getMessage());
+    private byte[] lookupBoundaryBytes(long osmId) {
+        byte[] key = longToByteArray(osmId);
+        return dataStoreManager.withReadLock(snapshot -> {
+            if (!snapshot.hasBoundariesDb()) {
+                throw new RuntimeException("Boundaries database not available");
             }
-            boundariesDb = null;
-        }
-        if (boundariesOptions != null) {
-            try {
-                boundariesOptions.close();
-            } catch (Exception e) {
-                logger.warn("Error closing boundaries database options: {}", e.getMessage());
+            for (DataStoreManager.DatasetHandle dataset : snapshot.datasets()) {
+                if (dataset.boundariesDb() == null) {
+                    continue;
+                }
+                byte[] data = dataset.boundariesDb().get(key);
+                if (data != null) {
+                    return data;
+                }
             }
-            boundariesOptions = null;
-        }
-        if (filterPolicy != null) {
-            try {
-                filterPolicy.close();
-            } catch (Exception e) {
-                logger.warn("Error closing boundaries filter policy: {}", e.getMessage());
-            }
-            filterPolicy = null;
-        }
-        if (blockCache != null) {
-            try {
-                blockCache.close();
-            } catch (Exception e) {
-                logger.warn("Error closing boundaries block cache: {}", e.getMessage());
-            }
-            blockCache = null;
-        }
+            return null;
+        });
     }
 
     /**
@@ -164,25 +98,18 @@ public class BoundaryService {
      * the public GeoJSON-only method.
      */
     public BoundaryVersionInfo getBoundaryVersion(long osmId, Long epochSeconds) {
-        if (boundariesDb == null) {
-            throw new RuntimeException("Boundaries database not available");
+        byte[] data = lookupBoundaryBytes(osmId);
+        if (data == null) {
+            throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
         }
-        try {
-            byte[] data = boundariesDb.get(longToByteArray(osmId));
-            if (data == null) {
-                throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
-            }
-            Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
-            SelectedBoundary selected = selectVersion(boundary, epochSeconds);
-            if (selected == null) {
-                return null;
-            }
-            return new BoundaryVersionInfo(selected.validFrom(), selected.validTo(), selected.version(),
-                    selected.level(), selected.name(), selected.code(),
-                    selected.geometry() == null ? null : GeometryHelper.convertJtsToGeoJson(selected.geometry()));
-        } catch (RocksDBException e) {
-            throw new RuntimeException("Database error retrieving boundary", e);
+        Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+        SelectedBoundary selected = selectVersion(boundary, epochSeconds);
+        if (selected == null) {
+            return null;
         }
+        return new BoundaryVersionInfo(selected.validFrom(), selected.validTo(), selected.version(),
+                selected.level(), selected.name(), selected.code(),
+                selected.geometry() == null ? null : GeometryHelper.convertJtsToGeoJson(selected.geometry()));
     }
 
     /**
@@ -192,12 +119,8 @@ public class BoundaryService {
     public GeoJsonGeometry getBoundaryGeometry(long osmId, Long epochSeconds) {
         logger.debug("Looking up boundary geometry for OSM ID: {} at {}", osmId, epochSeconds);
 
-        if (boundariesDb == null) {
-            throw new RuntimeException("Boundaries database not available");
-        }
-
         try {
-            byte[] data = boundariesDb.get(longToByteArray(osmId));
+            byte[] data = lookupBoundaryBytes(osmId);
             if (data == null) {
                 throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
             }
@@ -212,10 +135,9 @@ public class BoundaryService {
                 throw new POINotFoundException("No geometry data found for OSM ID: " + osmId);
             }
             return GeometryHelper.convertJtsToGeoJson(selected.geometry());
-        } catch (RocksDBException e) {
-            logger.error("RocksDB error retrieving boundary for OSM ID {}: {}", osmId, e.getMessage());
-            throw new RuntimeException("Database error retrieving boundary", e);
         } catch (POINotFoundException e) {
+            throw e;
+        } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
             logger.error("Error retrieving boundary for OSM ID {}: {}", osmId, e.getMessage());
@@ -249,28 +171,21 @@ public class BoundaryService {
      * optional geometry history response.
      */
     public List<BoundaryVersionInfo> getBoundaryHistory(long osmId) {
-        if (boundariesDb == null) {
-            throw new RuntimeException("Boundaries database not available");
+        byte[] data = lookupBoundaryBytes(osmId);
+        if (data == null) {
+            throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
         }
-        try {
-            byte[] data = boundariesDb.get(longToByteArray(osmId));
-            if (data == null) {
-                throw new POINotFoundException("No boundary found for OSM ID: " + osmId);
-            }
-            Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
-            List<BoundaryVersionInfo> result = new ArrayList<>();
-            BoundaryVersion reusable = new BoundaryVersion();
-            for (int i = 0; i < boundary.historyLength(); i++) {
-                boundary.history(reusable, i);
-                result.add(toVersionInfo(reusable.level(), reusable.name(), reusable.code(),
-                        reusable.validFrom(), reusable.validTo(), reusable.version(), reusable.geometry()));
-            }
-            result.add(toVersionInfo(boundary.level(), boundary.name(), boundary.code(),
-                    boundary.validFrom(), boundary.validTo(), boundary.version(), boundary.geometry()));
-            return result;
-        } catch (RocksDBException e) {
-            throw new RuntimeException("Database error retrieving boundary", e);
+        Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
+        List<BoundaryVersionInfo> result = new ArrayList<>();
+        BoundaryVersion reusable = new BoundaryVersion();
+        for (int i = 0; i < boundary.historyLength(); i++) {
+            boundary.history(reusable, i);
+            result.add(toVersionInfo(reusable.level(), reusable.name(), reusable.code(),
+                    reusable.validFrom(), reusable.validTo(), reusable.version(), reusable.geometry()));
         }
+        result.add(toVersionInfo(boundary.level(), boundary.name(), boundary.code(),
+                boundary.validFrom(), boundary.validTo(), boundary.version(), boundary.geometry()));
+        return result;
     }
 
     private BoundaryVersionInfo toVersionInfo(int level, String name, String code,

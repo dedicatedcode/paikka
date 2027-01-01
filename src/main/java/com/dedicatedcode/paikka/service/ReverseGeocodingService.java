@@ -26,18 +26,18 @@ import com.dedicatedcode.paikka.service.history.HistoryDateParser;
 import com.dedicatedcode.paikka.service.history.HistoryEntry;
 import com.dedicatedcode.paikka.service.history.HistoryMode;
 import com.dedicatedcode.paikka.service.history.HistoryTimelineMerger;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBReader;
-import org.rocksdb.*;
+import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.*;
 
 /**
@@ -50,111 +50,42 @@ public class ReverseGeocodingService {
     private static final Logger logger = LoggerFactory.getLogger(ReverseGeocodingService.class);
     private static final double SEARCH_RADIUS_KM = 10.0;
     private static final int MAX_SEARCH_RINGS = 3;
-    private static final long MEGABYTE = 1024L * 1024L;
-    private static final long BLOCK_SIZE = 64L * 1024L;
 
     private final PaikkaConfiguration config;
     private final S2Helper s2Helper;
     private final BuildingService buildingService;
-    private RocksDB shardsDb;
-    private Options shardsOptions;
-    private Cache blockCache;
-    private Filter filterPolicy;
+    private final DataStoreManager dataStoreManager;
+    private final boolean ownsDataStoreManager;
+
+    @Autowired
+    public ReverseGeocodingService(PaikkaConfiguration config,
+                                   S2Helper s2Helper,
+                                   BuildingService buildingService,
+                                   DataStoreManager dataStoreManager) {
+        this.config = config;
+        this.s2Helper = s2Helper;
+        this.buildingService = buildingService;
+        this.dataStoreManager = dataStoreManager;
+        this.ownsDataStoreManager = false;
+    }
 
     public ReverseGeocodingService(PaikkaConfiguration config, S2Helper s2Helper, BuildingService buildingService) {
         this.config = config;
         this.s2Helper = s2Helper;
         this.buildingService = buildingService;
-        initializeRocksDB();
-    }
-
-    private void initializeRocksDB() {
-        if (shardsDb != null) {
-            return;
-        }
-
-        try {
-            RocksDB.loadLibrary();
-            Path shardsDbPath = Paths.get(config.getDataDir(), "poi_shards");
-
-            // Check if the database directory exists
-            if (!shardsDbPath.toFile().exists()) {
-                logger.warn("POI shards database not found at: {}", shardsDbPath);
-                return;
-            }
-
-            long cacheSize = config.getRocksDbConfiguration().getPoiBlockCacheSizeMb() * MEGABYTE;
-            this.blockCache = new LRUCache(cacheSize);
-            this.filterPolicy = new BloomFilter(10, false);
-            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
-                    .setBlockCache(blockCache)
-                    .setFilterPolicy(filterPolicy)
-                    .setBlockSize(BLOCK_SIZE)
-                    .setCacheIndexAndFilterBlocks(true)
-                    .setPinL0FilterAndIndexBlocksInCache(true)
-                    .setWholeKeyFiltering(true);
-            this.shardsOptions = new Options()
-                    .setCreateIfMissing(false)
-                    .setTableFormatConfig(tableConfig)
-                    .setMaxOpenFiles(-1);
-            this.shardsDb = RocksDB.openReadOnly(shardsOptions, shardsDbPath.toString());
-            logger.info("Successfully initialized RocksDB for POI shards (block cache: {} MB)", cacheSize / MEGABYTE);
-        } catch (Exception e) {
-            logger.warn("Failed to initialize RocksDB for POI shards: {}", e.getMessage());
-            closeResources();
-        }
+        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
+        this.ownsDataStoreManager = true;
     }
 
     public synchronized void reloadDatabase() {
         logger.info("Reloading POI shards database...");
-        closeResources();
-        initializeRocksDB();
-
-        if (shardsDb != null) {
-            logger.info("POI shards database reloaded successfully");
-        } else {
-            logger.warn("POI shards database reload completed but database is not available");
-        }
+        dataStoreManager.reload();
     }
 
     @PreDestroy
     public synchronized void closeDatabase() {
-        closeResources();
-    }
-
-    private void closeResources() {
-        if (shardsDb != null) {
-            try {
-                shardsDb.close();
-                logger.info("Closed existing POI shards database connection");
-            } catch (Exception e) {
-                logger.warn("Error closing existing POI shards database: {}", e.getMessage());
-            }
-            shardsDb = null;
-        }
-        if (shardsOptions != null) {
-            try {
-                shardsOptions.close();
-            } catch (Exception e) {
-                logger.warn("Error closing POI shards database options: {}", e.getMessage());
-            }
-            shardsOptions = null;
-        }
-        if (filterPolicy != null) {
-            try {
-                filterPolicy.close();
-            } catch (Exception e) {
-                logger.warn("Error closing POI shards filter policy: {}", e.getMessage());
-            }
-            filterPolicy = null;
-        }
-        if (blockCache != null) {
-            try {
-                blockCache.close();
-            } catch (Exception e) {
-                logger.warn("Error closing POI shards block cache: {}", e.getMessage());
-            }
-            blockCache = null;
+        if (ownsDataStoreManager) {
+            dataStoreManager.close();
         }
     }
 
@@ -173,7 +104,7 @@ public class ReverseGeocodingService {
         int indexedBuildingCount;
 
         try {
-            if (shardsDb == null) {
+            if (!dataStoreManager.getCurrentSnapshot().hasPoiDb()) {
                 throw new RuntimeException("RocksDB not available for reverse geocoding - database not initialized");
             }
 
@@ -264,67 +195,81 @@ public class ReverseGeocodingService {
     }
 
     private List<POIData> loadPOIsFromShard(long shardId, Long epochSeconds, HistoryMode historyMode) throws RocksDBException {
-        if (shardsDb == null) {
-            logger.debug("RocksDB not initialized");
-            return Collections.emptyList();
-        }
-
         byte[] key = s2Helper.longToByteArray(shardId);
-        byte[] data = shardsDb.get(key);
-        if (data == null) {
+        List<byte[]> payloads = dataStoreManager.withReadLock(snapshot -> {
+            List<byte[]> found = new ArrayList<>(1);
+            boolean mixedVersions = snapshot.hasMixedDataVersions();
+            for (DataStoreManager.DatasetHandle dataset : snapshot.datasets()) {
+                if (dataset.poiDb() == null || !dataset.mightCoverShard(shardId)) {
+                    continue;
+                }
+                byte[] data = dataset.poiDb().get(key);
+                if (data != null) {
+                    found.add(data);
+                    if (!mixedVersions) {
+                        break;
+                    }
+                }
+            }
+            return found;
+        });
+
+        if (payloads.isEmpty()) {
             return Collections.emptyList();
         }
 
-        POIList poiList = POIList.getRootAsPOIList(ByteBuffer.wrap(data));
         List<POIData> pois = new ArrayList<>();
         long now = System.currentTimeMillis() / 1000L;
 
-        for (int i = 0; i < poiList.poisLength(); i++) {
-            POI poi = poiList.pois(i);
-            LoadedState selected = null;
+        for (byte[] data : payloads) {
+            POIList poiList = POIList.getRootAsPOIList(ByteBuffer.wrap(data));
+            for (int i = 0; i < poiList.poisLength(); i++) {
+                POI poi = poiList.pois(i);
+                LoadedState selected = null;
 
-            if (epochSeconds == null) {
-                if (isActive(poi.validFrom(), poi.validTo(), now)) {
-                    selected = loadState(poi);
+                if (epochSeconds == null) {
+                    if (isActive(poi.validFrom(), poi.validTo(), now)) {
+                        selected = loadState(poi);
+                    } else {
+                        PoiVersion reusable = new PoiVersion();
+                        for (int j = 0; j < poi.historyLength(); j++) {
+                            poi.history(reusable, j);
+                            if (isActive(reusable.validFrom(), reusable.validTo(), now)) {
+                                if (selected == null || reusable.validFrom() >= selected.validFrom()) {
+                                    selected = loadState(reusable);
+                                }
+                            }
+                        }
+                    }
                 } else {
                     PoiVersion reusable = new PoiVersion();
                     for (int j = 0; j < poi.historyLength(); j++) {
                         poi.history(reusable, j);
-                        if (isActive(reusable.validFrom(), reusable.validTo(), now)) {
+                        if (isActive(reusable.validFrom(), reusable.validTo(), epochSeconds)) {
                             if (selected == null || reusable.validFrom() >= selected.validFrom()) {
                                 selected = loadState(reusable);
                             }
                         }
                     }
-                }
-            } else {
-                PoiVersion reusable = new PoiVersion();
-                for (int j = 0; j < poi.historyLength(); j++) {
-                    poi.history(reusable, j);
-                    if (isActive(reusable.validFrom(), reusable.validTo(), epochSeconds)) {
-                        if (selected == null || reusable.validFrom() >= selected.validFrom()) {
-                            selected = loadState(reusable);
+                    if (isActive(poi.validFrom(), poi.validTo(), epochSeconds)) {
+                        if (selected == null || poi.validFrom() >= selected.validFrom()) {
+                            selected = loadState(poi);
                         }
                     }
                 }
-                if (isActive(poi.validFrom(), poi.validTo(), epochSeconds)) {
-                    if (selected == null || poi.validFrom() >= selected.validFrom()) {
-                        selected = loadState(poi);
-                    }
+                if (selected == null) {
+                    continue;
                 }
-            }
-            if (selected == null) {
-                continue;
-            }
 
-            List<HistoryEntry> history = historyMode == HistoryMode.NONE
-                    ? List.of() : loadHistoryEntries(poi, historyMode);
-            int osmType = poi.osmType();
-            POIData poiData = new POIData(poi.id(), selected.lat(), selected.lon(),
-                    selected.type(), selected.subtype(), selected.names(), selected.address(),
-                    selected.hierarchy(), shardId, selected.boundary(), osmType,
-                    selected.validFrom(), selected.validTo(), selected.version(), history);
-            pois.add(poiData);
+                List<HistoryEntry> history = historyMode == HistoryMode.NONE
+                        ? List.of() : loadHistoryEntries(poi, historyMode);
+                int osmType = poi.osmType();
+                POIData poiData = new POIData(poi.id(), selected.lat(), selected.lon(),
+                        selected.type(), selected.subtype(), selected.names(), selected.address(),
+                        selected.hierarchy(), shardId, selected.boundary(), osmType,
+                        selected.validFrom(), selected.validTo(), selected.version(), history);
+                pois.add(poiData);
+            }
         }
         return pois;
     }

@@ -104,6 +104,10 @@ See [Historical Data (Point-in-Time History)](#historical-data-point-in-time-his
 - `GET /api/v1/reverse?lat={lat}&lon={lon}[&lang={lang}][&limit={limit}][&unnamedBuildings={count}][&date={date}][&history=none|summary|full|merged]` - Reverse geocoding or querying a point-in-time snapshot
 - `GET /api/v1/geometry/{osmId}` - Retrieve geometry for OSM objects
 - `GET /api/v1/geometry/{dataVersion}/{osmId}[?date={date}]` - Retrieve current or historical boundary geometry
+- `GET /api/v1/extracts` - List extractable countries and current `dataVersion` (when `EXTRACTS_ENABLED=true`)
+- `GET /api/v1/extracts/{dataVersion}/{code}/manifest.json` - Retrieve chunk manifest (or build status) for a country extract
+- `POST /api/v1/extracts/{dataVersion}/{code}` - Trigger on-the-fly generation of an uncached country extract
+- `GET /api/v1/extracts/{dataVersion}/{code}/parts/{index}.bin` - Download an immutable 64 MB extract chunk
 
 ### Web Interface
 - `GET /` - About page with project information
@@ -399,6 +403,15 @@ When running with Docker, you can configure the service using environment variab
 | `SLOW_QUERY_THRESHOLD_MS` | Log queries slower than this with phase timings | `200` |
 | `STATS_DB_PATH` | Path to the statistics database | `/stats/stats.db` |
 | `ADMIN_PASSWORD` | Password for admin interface access (required) | _(empty - admin interface disabled if not set)_ |
+| `EXTRACTS_ENABLED` | Enable on-the-fly country extract generation and serving endpoints | `false` |
+| `EXTRACTS_CACHE_DIR` | Local disk cache directory for generated country extracts | `/extract-cache` |
+| `EXTRACTS_MAX_CACHE_SIZE_GB` | Maximum local LRU disk cache size for extracts (GB) | `20` |
+| `EXTRACTS_CHUNK_SIZE_MB` | Immutable download chunk size in MB (kept well below Cloudflare's 512 MB limit) | `64` |
+| `EXTRACTS_MAX_QUEUE_SIZE` | Maximum number of queued extract build jobs | `8` |
+| `EXTRACTS_BUILDS_PER_IP_PER_HOUR` | Max uncached extract builds triggered per IP per hour | `3` |
+| `EXTRACTS_TRUST_CLOUDFLARE_IP` | Use `CF-Connecting-IP` header for extract rate limiting | `false` |
+| `EXTRACT_SOURCE_URL` | Upstream Paikka URL to auto-sync country extracts from on startup | _(empty)_ |
+| `EXTRACT_REGIONS` | Comma-separated ISO 3166-1 alpha-2 country codes to auto-sync (e.g. `DE,AT,CH`) | _(empty)_ |
 | `APP_LOG_LEVEL` | Log level for the application (`DEBUG`, `INFO`, `WARN`, `ERROR`) | `INFO` |
 | `ROOT_LOG_LEVEL` | Root log level | `WARN` |
 
@@ -686,6 +699,52 @@ Latency metrics are warm-JIT/warm-cache steady-state numbers. For cold-start mea
 
 - Visit `http://localhost:8080/` for the about page
 - Visit `http://localhost:8080/login` to access the admin dashboard (requires `ADMIN_PASSWORD` to be set)
+
+## Regional Country Extracts
+
+A planet-scale PAIKKA instance can generate and serve country-level extracts (`ISO 3166-1 alpha-2`, e.g. `DE`, `AT`, `CH`, `US`) **on the fly** directly from its live RocksDB stores — with zero extra time added to the planet import and bounded local disk usage via an LRU cache.
+
+### Serving Extracts (Upstream / Planet Instance)
+
+Enable extract serving via environment variables:
+
+```bash
+EXTRACTS_ENABLED=true
+EXTRACTS_CACHE_DIR=/extract-cache
+EXTRACTS_MAX_CACHE_SIZE_GB=20
+EXTRACTS_CHUNK_SIZE_MB=64
+EXTRACTS_BUILDS_PER_IP_PER_HOUR=3
+EXTRACTS_TRUST_CLOUDFLARE_IP=true
+```
+
+- Extracts are built asynchronously in a single background worker (using `ReadOptions.setFillCache(false)` so live reverse-geocoding caches are not evicted) and stored as uncompressed tar archives sliced into immutable 64 MB chunks.
+- `GET` requests never trigger builds; only `POST /api/v1/extracts/{dataVersion}/{code}` enqueues an uncached country build (rate-limited per IP).
+- When `/admin/refresh-db` loads a new `dataVersion`, old cached extracts are automatically purged.
+- **Cloudflare Free Tier caching:** Add a Cache Rule matching `URI Path starts with /api/v1/extracts/` → **Eligible for cache** (respect origin `Cache-Control`). Cached manifests and 64 MB chunks emit `Cache-Control: public, max-age=31536000, immutable`, while in-progress/uncached responses emit `no-store`.
+
+### Consuming Single or Multiple Extracts (Self-Hosted Instance)
+
+PAIKKA can load one or more regional extracts side by side from `<DATA_DIR>/extracts/<CODE>/` while sharing a single set of RocksDB block caches (constant memory regardless of how many countries are loaded).
+
+**Option 1 — CLI download:**
+```bash
+java -jar paikka-app.jar --download-extracts DE,AT,CH \
+  --extract-source https://geo.dedicatedcode.com \
+  --data-dir /path/to/data
+```
+
+**Option 2 — Automatic startup sync in Docker:**
+```bash
+docker run -d \
+  -v /path/to/your/data:/data \
+  -v /path/to/stats:/stats \
+  -p 8080:8080 \
+  -e EXTRACT_SOURCE_URL=https://geo.dedicatedcode.com \
+  -e EXTRACT_REGIONS=DE,AT,CH \
+  dedicatedcode/paikka:latest
+```
+
+Each chunk is verified with SHA-256 and streamed straight into `/data/extracts/<CODE>/` without storing a second full copy of the archive on disk. Already up-to-date regions are skipped automatically.
 
 ## Integration with Reitti
 

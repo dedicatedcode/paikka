@@ -20,15 +20,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 @Service
 @ConditionalOnProperty(name = "paikka.import-mode", havingValue = "false", matchIfMissing = true)
@@ -38,13 +44,24 @@ public class MetadataService {
 
     private final ObjectMapper objectMapper;
     private final MetaDataProvider provider;
+    private final DataStoreManager dataStoreManager;
 
-    private volatile PaikkaMetadata metadata; // Change type to PaikkaMetadata
+    private volatile PaikkaMetadata metadata;
+    private volatile List<PaikkaMetadata> loadedDatasetMetadata = List.of();
 
-    public MetadataService(MetaDataProvider provider, ObjectMapper objectMapper) {
+    @Autowired
+    public MetadataService(MetaDataProvider provider, ObjectMapper objectMapper, DataStoreManager dataStoreManager) {
         this.provider = provider;
         this.objectMapper = objectMapper;
+        this.dataStoreManager = dataStoreManager;
         this.metadata = null;
+        if (this.dataStoreManager != null) {
+            this.dataStoreManager.addReloadListener(this::reload);
+        }
+    }
+
+    public MetadataService(MetaDataProvider provider, ObjectMapper objectMapper) {
+        this(provider, objectMapper, null);
     }
 
     @PostConstruct
@@ -53,27 +70,44 @@ public class MetadataService {
     }
 
     /**
-     * Loads the metadata from the paikka_metadata.json file.
+     * Loads the metadata from the root paikka_metadata.json file and/or any loaded regional extracts.
      * This method is synchronized to prevent race conditions during reload.
      */
     private synchronized void loadMetadata() {
-        if (!provider.exists()) {
-            logger.warn("Metadata file not!. Running without metadata.");
-            this.metadata = null; // Set to null if file not found
-            return;
+        PaikkaMetadata rootMeta = null;
+        if (provider.exists()) {
+            try (InputStream is = provider.get()) {
+                rootMeta = objectMapper.readValue(is, PaikkaMetadata.class);
+                logger.info("Metadata loaded successfully");
+            } catch (IOException e) {
+                logger.error("Failed to load metadata:", e);
+            }
         }
 
-        try (InputStream is = provider.get()) {
-            this.metadata = objectMapper.readValue(is, PaikkaMetadata.class); // Deserialize to PaikkaMetadata
-            logger.info("Metadata loaded successfully");
-        } catch (IOException e) {
-            logger.error("Failed to load metadata:", e);
-            this.metadata = null; // Set to null on error
+        List<PaikkaMetadata> datasetMetas = new ArrayList<>();
+        if (dataStoreManager != null) {
+            for (DataStoreManager.DatasetHandle dataset : dataStoreManager.getCurrentSnapshot().datasets()) {
+                if (dataset.metadata() != null) {
+                    datasetMetas.add(dataset.metadata());
+                }
+            }
+        }
+
+        this.loadedDatasetMetadata = List.copyOf(datasetMetas);
+        if (rootMeta != null) {
+            this.metadata = rootMeta;
+        } else if (!datasetMetas.isEmpty()) {
+            this.metadata = datasetMetas.getFirst();
+        } else {
+            if (!provider.exists()) {
+                logger.warn("Metadata file not found. Running without metadata.");
+            }
+            this.metadata = null;
         }
     }
 
     /**
-     * Reloads the metadata. Useful after a new import.
+     * Reloads the metadata. Useful after a new import or extract refresh.
      */
     public void reload() {
         logger.info("Reloading metadata...");
@@ -91,6 +125,30 @@ public class MetadataService {
     }
 
     /**
+     * Returns all data versions currently served across loaded datasets.
+     */
+    public Set<String> getLoadedDataVersions() {
+        Set<String> versions = new LinkedHashSet<>();
+        if (metadata != null && metadata.dataVersion() != null) {
+            versions.add(metadata.dataVersion());
+        }
+        for (PaikkaMetadata item : loadedDatasetMetadata) {
+            if (item.dataVersion() != null) {
+                versions.add(item.dataVersion());
+            }
+        }
+        return Collections.unmodifiableSet(versions);
+    }
+
+    public boolean isDataVersionLoaded(String dataVersion) {
+        Set<String> loaded = getLoadedDataVersions();
+        if (loaded.isEmpty()) {
+            return true;
+        }
+        return loaded.contains(dataVersion);
+    }
+
+    /**
      * Returns the full metadata map.
      * Converts the PaikkaMetadata record to a Map for compatibility with existing consumers.
      */
@@ -98,7 +156,6 @@ public class MetadataService {
         if (metadata == null) {
             return Collections.emptyMap();
         }
-        // Convert PaikkaMetadata record to a Map
         Map<String, Object> metadataMap = new HashMap<>();
         metadataMap.put("importTimestamp", metadata.importTimestamp());
         metadataMap.put("dataVersion", metadata.dataVersion());
@@ -106,12 +163,52 @@ public class MetadataService {
         metadataMap.put("gridLevel", metadata.gridLevel());
         metadataMap.put("paikkaVersion", metadata.paikkaVersion());
         metadataMap.put("geometryFormat", metadata.geometryFormat() != null ? metadata.geometryFormat() : "wkb");
-        metadataMap.put("historyEnabled", Boolean.TRUE.equals(metadata.historyEnabled()));
+        metadataMap.put("historyEnabled", isHistoryAvailable());
         metadataMap.put("historySchemaVersion", metadata.historySchemaVersion() != null ? metadata.historySchemaVersion() : 0);
+        if (metadata.regionCode() != null && loadedDatasetMetadata.size() <= 1) {
+            metadataMap.put("regionCode", metadata.regionCode());
+            if (metadata.regionName() != null) {
+                metadataMap.put("regionName", metadata.regionName());
+            }
+        }
+
+        List<Map<String, Object>> regions = new ArrayList<>();
+        for (PaikkaMetadata item : loadedDatasetMetadata) {
+            if (item.regionCode() != null) {
+                Map<String, Object> region = new LinkedHashMap<>();
+                region.put("code", item.regionCode());
+                if (item.regionName() != null) {
+                    region.put("name", item.regionName());
+                }
+                region.put("dataVersion", item.dataVersion());
+                region.put("importTimestamp", item.importTimestamp());
+                region.put("historyEnabled", Boolean.TRUE.equals(item.historyEnabled()));
+                if (item.bounds() != null) {
+                    region.put("bounds", item.bounds());
+                }
+                regions.add(Collections.unmodifiableMap(region));
+            }
+        }
+        if (!regions.isEmpty()) {
+            metadataMap.put("regions", Collections.unmodifiableList(regions));
+        }
+
         return Collections.unmodifiableMap(metadataMap);
     }
 
     public boolean isHistoryAvailable() {
-        return metadata != null && Boolean.TRUE.equals(metadata.historyEnabled());
+        if (metadata != null && Boolean.TRUE.equals(metadata.historyEnabled())) {
+            return true;
+        }
+        for (PaikkaMetadata item : loadedDatasetMetadata) {
+            if (Boolean.TRUE.equals(item.historyEnabled())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public PaikkaMetadata getPrimaryMetadata() {
+        return metadata;
     }
 }

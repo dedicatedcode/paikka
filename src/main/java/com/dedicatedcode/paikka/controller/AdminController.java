@@ -16,21 +16,15 @@
 
 package com.dedicatedcode.paikka.controller;
 
-import com.dedicatedcode.paikka.service.ReverseGeocodingService;
-import com.dedicatedcode.paikka.service.BoundaryService;
-import com.dedicatedcode.paikka.service.MetadataService;
-import com.dedicatedcode.paikka.service.BuildingService;
+import com.dedicatedcode.paikka.service.DataStoreManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.HashMap;
@@ -44,19 +38,10 @@ public class AdminController {
     
     private static final Logger logger = LoggerFactory.getLogger(AdminController.class);
     
-    private final ReverseGeocodingService reverseGeocodingService;
-    private final BoundaryService boundaryService;
-    private final MetadataService metadataService;
-    private final BuildingService buildingService;
+    private final DataStoreManager dataStoreManager;
 
-    public AdminController(ReverseGeocodingService reverseGeocodingService, 
-                          BoundaryService boundaryService, 
-                          MetadataService metadataService,
-                          BuildingService buildingService) {
-        this.reverseGeocodingService = reverseGeocodingService;
-        this.boundaryService = boundaryService;
-        this.metadataService = metadataService;
-        this.buildingService = buildingService;
+    public AdminController(DataStoreManager dataStoreManager) {
+        this.dataStoreManager = dataStoreManager;
     }
 
     @PostMapping(value = "/refresh-db", produces = "application/json")
@@ -64,21 +49,8 @@ public class AdminController {
         logger.info("Database refresh requested");
         
         try {
-            // Reload the search service (POI shards database)
-            logger.info("Reloading POI shards database...");
-            reverseGeocodingService.reloadDatabase();
-            
-            // Reload the boundary service (boundaries database)
-            logger.info("Reloading boundaries database...");
-            boundaryService.reloadDatabase();
-
-            // Reload the building service (buildings database)
-            logger.info("Reloading buildings database...");
-            buildingService.reloadDatabase();
-
-            // Reload metadata
-            logger.info("Reloading metadata...");
-            metadataService.reload();
+            // Atomically reload all RocksDB stores and trigger registered reload listeners
+            dataStoreManager.reload();
             
             logger.info("Database refresh completed successfully");
             

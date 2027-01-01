@@ -16,8 +16,10 @@
 
 package com.dedicatedcode.paikka;
 
+import com.dedicatedcode.paikka.service.extract.ExtractDownloader;
 import com.dedicatedcode.paikka.service.importer.ImportService;
 import com.dedicatedcode.paikka.service.importer.StandaloneBoundaryImporter;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,6 +27,7 @@ import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
+import java.nio.file.Paths;
 import java.util.*;
 
 @SpringBootApplication
@@ -44,6 +47,11 @@ public class PaikkaApplication implements CommandLineRunner {
                 printHelp();
                 System.exit(0);
             }
+        }
+
+        if (isDownloadExtractsMode(args)) {
+            runDownloadExtracts(args);
+            return;
         }
 
         SpringApplication app = new SpringApplication(PaikkaApplication.class);
@@ -194,6 +202,11 @@ public class PaikkaApplication implements CommandLineRunner {
         System.out.println("     Imports administrative boundaries from OpenStreetMap PBF files into the Paikka datastore.");
         System.out.println("     All specified PBF files are processed.");
 
+        System.out.println("\n  4. Download Extracts Mode (requires --download-extracts flag):");
+        System.out.println("     Downloads and unpacks one or more country extracts from an upstream Paikka server.");
+        System.out.println("     Example:");
+        System.out.println("       java -jar paikka.jar --download-extracts DE,AT,CH --extract-source https://geo.dedicatedcode.com --data-dir /data");
+
         System.out.println("\nImport Mode Options:");
         System.out.println("  --import                  Enable standard import mode (required for data import)");
         System.out.println("  --history                 Treat input as OSM history and store inline historical timelines");
@@ -217,6 +230,61 @@ public class PaikkaApplication implements CommandLineRunner {
         System.out.println("  java -jar paikka.jar --import /data/osm1.pbf /data/osm2.pbf");
         System.out.println("  # Boundary Import");
         System.out.println("  java -jar paikka.jar --boundary-import --pbf-file /data/boundaries.pbf --data-dir ./data");
+    }
+
+    private static boolean isDownloadExtractsMode(String[] args) {
+        for (String arg : args) {
+            if ("--download-extracts".equals(arg) || arg.startsWith("--download-extracts=")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void runDownloadExtracts(String[] args) {
+        List<String> regions = new ArrayList<>();
+        String sourceUrl = "https://geo.dedicatedcode.com";
+        String dataDir = "./data";
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
+            if ("--download-extracts".equals(arg)) {
+                if (i + 1 >= args.length) {
+                    logger.error("Missing --download-extracts value (expected comma-separated ISO country codes, e.g. DE,AT,CH)");
+                    System.exit(1);
+                }
+                regions.add(args[++i]);
+            } else if (arg.startsWith("--download-extracts=")) {
+                regions.add(arg.substring("--download-extracts=".length()));
+            } else if ("--extract-source".equals(arg)) {
+                if (i + 1 >= args.length) {
+                    logger.error("Missing --extract-source value");
+                    System.exit(1);
+                }
+                sourceUrl = args[++i];
+            } else if (arg.startsWith("--extract-source=")) {
+                sourceUrl = arg.substring("--extract-source=".length());
+            } else if ("--data-dir".equals(arg)) {
+                if (i + 1 >= args.length) {
+                    logger.error("Missing --data-dir value");
+                    System.exit(1);
+                }
+                dataDir = args[++i];
+            } else if (arg.startsWith("--data-dir=")) {
+                dataDir = arg.substring("--data-dir=".length());
+            }
+        }
+
+        try {
+            ExtractDownloader downloader = new ExtractDownloader(new ObjectMapper());
+            ExtractDownloader.SyncResult result = downloader.downloadExtracts(sourceUrl, regions, Paths.get(dataDir));
+            logger.info("Extract download complete (version={}, downloaded={}, skipped={})",
+                    result.dataVersion(), result.downloadedRegions(), result.skippedRegions());
+            System.exit(0);
+        } catch (Exception e) {
+            logger.error("Extract download failed: {}", e.getMessage(), e);
+            System.exit(1);
+        }
     }
 
     private static void printImportUsage() {

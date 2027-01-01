@@ -22,26 +22,19 @@ import com.dedicatedcode.paikka.flatbuffers.BuildingList;
 import com.dedicatedcode.paikka.flatbuffers.BuildingVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Point;
-import org.rocksdb.BlockBasedTableConfig;
-import org.rocksdb.BloomFilter;
-import org.rocksdb.Cache;
-import org.rocksdb.Filter;
-import org.rocksdb.LRUCache;
-import org.rocksdb.Options;
-import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -57,110 +50,36 @@ public class BuildingService {
     
     private static final Logger logger = LoggerFactory.getLogger(BuildingService.class);
     private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
-    
-    private static final long MEGABYTE = 1024L * 1024L;
-    private static final long BLOCK_SIZE = 64L * 1024L;
 
     private final PaikkaConfiguration config;
     private final S2Helper s2Helper;
-    private RocksDB buildingsDb;
-    private Options buildingsOptions;
-    private Cache blockCache;
-    private Filter filterPolicy;
+    private final DataStoreManager dataStoreManager;
+    private final boolean ownsDataStoreManager;
+
+    @Autowired
+    public BuildingService(PaikkaConfiguration config, S2Helper s2Helper, DataStoreManager dataStoreManager) {
+        this.config = config;
+        this.s2Helper = s2Helper;
+        this.dataStoreManager = dataStoreManager;
+        this.ownsDataStoreManager = false;
+    }
 
     public BuildingService(PaikkaConfiguration config, S2Helper s2Helper) {
         this.config = config;
         this.s2Helper = s2Helper;
-        initializeRocksDB();
+        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
+        this.ownsDataStoreManager = true;
     }
-    
-    private void initializeRocksDB() {
-        if (buildingsDb != null) {
-            return;
-        }
-        
-        try {
-            RocksDB.loadLibrary();
-            Path buildingsDbPath = Paths.get(config.getDataDir(), "buildings_shards");
-            
-            // Check if the database directory exists
-            if (!buildingsDbPath.toFile().exists()) {
-                logger.warn("Buildings database not found at: {}", buildingsDbPath);
-                return;
-            }
 
-            long cacheSize = config.getRocksDbConfiguration().getBuildingsBlockCacheSizeMb() * MEGABYTE;
-            this.blockCache = new LRUCache(cacheSize);
-            this.filterPolicy = new BloomFilter(10, false);
-            BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
-                    .setBlockCache(blockCache)
-                    .setFilterPolicy(filterPolicy)
-                    .setBlockSize(BLOCK_SIZE)
-                    .setCacheIndexAndFilterBlocks(true)
-                    .setPinL0FilterAndIndexBlocksInCache(true)
-                    .setWholeKeyFiltering(true);
-            this.buildingsOptions = new Options()
-                    .setCreateIfMissing(false)
-                    .setTableFormatConfig(tableConfig)
-                    .setMaxOpenFiles(-1);
-            this.buildingsDb = RocksDB.openReadOnly(buildingsOptions, buildingsDbPath.toString());
-            logger.info("Successfully initialized RocksDB for buildings (block cache: {} MB)", cacheSize / MEGABYTE);
-        } catch (Exception e) {
-            logger.warn("Failed to initialize RocksDB for buildings: {}", e.getMessage());
-            closeResources();
-        }
-    }
-    
     public synchronized void reloadDatabase() {
         logger.info("Reloading buildings database...");
-        closeResources();
-        initializeRocksDB();
-        
-        if (buildingsDb != null) {
-            logger.info("Buildings database reloaded successfully");
-        } else {
-            logger.warn("Buildings database reload completed but database is not available");
-        }
+        dataStoreManager.reload();
     }
 
     @PreDestroy
     public synchronized void closeDatabase() {
-        closeResources();
-    }
-
-    private void closeResources() {
-        if (buildingsDb != null) {
-            try {
-                buildingsDb.close();
-                logger.info("Closed existing buildings database connection");
-            } catch (Exception e) {
-                logger.warn("Error closing existing buildings database: {}", e.getMessage());
-            }
-            buildingsDb = null;
-        }
-        if (buildingsOptions != null) {
-            try {
-                buildingsOptions.close();
-            } catch (Exception e) {
-                logger.warn("Error closing buildings database options: {}", e.getMessage());
-            }
-            buildingsOptions = null;
-        }
-        if (filterPolicy != null) {
-            try {
-                filterPolicy.close();
-            } catch (Exception e) {
-                logger.warn("Error closing buildings filter policy: {}", e.getMessage());
-            }
-            filterPolicy = null;
-        }
-        if (blockCache != null) {
-            try {
-                blockCache.close();
-            } catch (Exception e) {
-                logger.warn("Error closing buildings block cache: {}", e.getMessage());
-            }
-            blockCache = null;
+        if (ownsDataStoreManager) {
+            dataStoreManager.close();
         }
     }
     
@@ -198,7 +117,7 @@ public class BuildingService {
     }
 
     public BuildingInfo getBuildingInfo(double lat, double lon, Long epochSeconds, BuildingLookupContext context) {
-        if (buildingsDb == null) {
+        if (!isAvailable()) {
             logger.debug("Buildings database not initialized");
             return null;
         }
@@ -211,13 +130,12 @@ public class BuildingService {
             shardsToSearch.addAll(s2Helper.getNeighborShards(centerShardId));
 
             for (Long shardId : shardsToSearch) {
-                BuildingShardIndex shard = context.get(shardId);
-                if (shard == null) {
-                    continue;
-                }
-                Building building = shard.findContaining(point, epochSeconds);
-                if (building != null) {
-                    return decodeBuildingInfo(building, epochSeconds);
+                List<BuildingShardIndex> shardIndices = context.get(shardId);
+                for (BuildingShardIndex shard : shardIndices) {
+                    Building building = shard.findContaining(point, epochSeconds);
+                    if (building != null) {
+                        return decodeBuildingInfo(building, epochSeconds);
+                    }
                 }
             }
 
@@ -244,18 +162,20 @@ public class BuildingService {
     }
 
     public BuildingInfo getBuildingById(long osmId, long shardId, Long epochSeconds, BuildingLookupContext context) {
-        if (buildingsDb == null) {
+        if (!isAvailable()) {
             logger.debug("Buildings database not initialized");
             return null;
         }
 
         try {
-            BuildingShardIndex shard = context.get(shardId);
-            if (shard == null) {
-                return null;
+            List<BuildingShardIndex> shardIndices = context.get(shardId);
+            for (BuildingShardIndex shard : shardIndices) {
+                Building building = shard.findById(osmId, epochSeconds);
+                if (building != null) {
+                    return decodeBuildingInfo(building, epochSeconds);
+                }
             }
-            Building building = shard.findById(osmId, epochSeconds);
-            return building == null ? null : decodeBuildingInfo(building, epochSeconds);
+            return null;
         } catch (RocksDBException e) {
             logger.error("RocksDB error while querying building {} in shard {}", osmId, shardId, e);
             return null;
@@ -265,6 +185,27 @@ public class BuildingService {
         }
     }
 
+    private List<byte[]> readBuildingShardData(long shardId) throws RocksDBException {
+        byte[] key = s2Helper.longToByteArray(shardId);
+        return dataStoreManager.withReadLock(snapshot -> {
+            List<byte[]> payloads = new ArrayList<>(1);
+            boolean mixedVersions = snapshot.hasMixedDataVersions();
+            for (DataStoreManager.DatasetHandle dataset : snapshot.datasets()) {
+                if (dataset.buildingsDb() == null || !dataset.mightCoverShard(shardId)) {
+                    continue;
+                }
+                byte[] data = dataset.buildingsDb().get(key);
+                if (data != null) {
+                    payloads.add(data);
+                    if (!mixedVersions) {
+                        break;
+                    }
+                }
+            }
+            return payloads;
+        });
+    }
+
     /**
      * Request-scoped set of parsed building shards.
      */
@@ -272,7 +213,7 @@ public class BuildingService {
 
         private final int maxShards;
         private final long maxBytes;
-        private final Map<Long, BuildingShardIndex> shards = new LinkedHashMap<>(16, 0.75f, true);
+        private final Map<Long, List<BuildingShardIndex>> shards = new LinkedHashMap<>(16, 0.75f, true);
         private long indexedBytes;
         private int loadedShards;
         private int indexedBuildings;
@@ -282,34 +223,42 @@ public class BuildingService {
             this.maxBytes = Math.max(1024L * 1024L, maxBytes);
         }
 
-        private BuildingShardIndex get(long shardId) throws RocksDBException {
-            BuildingShardIndex cached = shards.get(shardId);
+        private List<BuildingShardIndex> get(long shardId) throws RocksDBException {
+            List<BuildingShardIndex> cached = shards.get(shardId);
             if (cached != null) {
                 return cached;
             }
 
-            byte[] data = buildingsDb.get(s2Helper.longToByteArray(shardId));
-            if (data == null) {
-                return null;
+            List<byte[]> payloads = readBuildingShardData(shardId);
+            if (payloads.isEmpty()) {
+                return List.of();
             }
 
-            BuildingShardIndex index = BuildingShardIndex.build(data);
-            loadedShards++;
-            indexedBuildings += index.count();
+            List<BuildingShardIndex> indices = new ArrayList<>(payloads.size());
+            long totalEstimatedBytes = 0;
+            for (byte[] data : payloads) {
+                BuildingShardIndex index = BuildingShardIndex.build(data);
+                indices.add(index);
+                totalEstimatedBytes += index.estimatedBytes();
+                loadedShards++;
+                indexedBuildings += index.count();
+            }
 
-            if (index.estimatedBytes() <= maxBytes) {
+            if (totalEstimatedBytes <= maxBytes) {
                 while (!shards.isEmpty()
-                        && (shards.size() >= maxShards || indexedBytes + index.estimatedBytes() > maxBytes)) {
-                    Iterator<Map.Entry<Long, BuildingShardIndex>> iterator = shards.entrySet().iterator();
-                    Map.Entry<Long, BuildingShardIndex> eldest = iterator.next();
+                        && (shards.size() >= maxShards || indexedBytes + totalEstimatedBytes > maxBytes)) {
+                    Iterator<Map.Entry<Long, List<BuildingShardIndex>>> iterator = shards.entrySet().iterator();
+                    Map.Entry<Long, List<BuildingShardIndex>> eldest = iterator.next();
                     iterator.remove();
-                    indexedBytes -= eldest.getValue().estimatedBytes();
+                    for (BuildingShardIndex idx : eldest.getValue()) {
+                        indexedBytes -= idx.estimatedBytes();
+                    }
                 }
-                shards.put(shardId, index);
-                indexedBytes += index.estimatedBytes();
+                shards.put(shardId, indices);
+                indexedBytes += totalEstimatedBytes;
             }
 
-            return index;
+            return indices;
         }
 
         public int getLoadedShards() {
@@ -572,7 +521,7 @@ public class BuildingService {
      * Check if the buildings database is available.
      */
     public boolean isAvailable() {
-        return buildingsDb != null;
+        return dataStoreManager.getCurrentSnapshot().hasBuildingsDb();
     }
     
     /**

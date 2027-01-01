@@ -62,6 +62,13 @@ if [ -n "$SCRATCH_DIR" ]; then
   chown -R paikka:paikka $SCRATCH_DIR
 fi
 
+# Optional regional extract cache directory (when EXTRACTS_ENABLED=true)
+if [ "$EXTRACTS_ENABLED" = "true" ]; then
+  EXTRACTS_CACHE_DIR="${EXTRACTS_CACHE_DIR:-/extract-cache}"
+  mkdir -p "$EXTRACTS_CACHE_DIR"
+  chown -R paikka:paikka "$EXTRACTS_CACHE_DIR"
+fi
+
 # Switch to data directory
 cd $DATA_DIR
 

@@ -20,6 +20,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Name;
 import org.springframework.context.annotation.Configuration;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import com.dedicatedcode.paikka.service.history.HistoryMode;
 
 @Configuration
@@ -37,6 +40,8 @@ public class PaikkaConfiguration {
     private SimplificationConfiguration simplificationConfiguration = new SimplificationConfiguration();
     @Name("rocksdb")
     private RocksDbConfiguration rocksDbConfiguration = new RocksDbConfiguration();
+    @Name("extracts")
+    private ExtractsConfiguration extractsConfiguration = new ExtractsConfiguration();
 
     public ImportConfiguration getImportConfiguration() {
         return importConfiguration;
@@ -84,6 +89,14 @@ public class PaikkaConfiguration {
 
     public void setRocksDbConfiguration(RocksDbConfiguration rocksDbConfiguration) {
         this.rocksDbConfiguration = rocksDbConfiguration;
+    }
+
+    public ExtractsConfiguration getExtractsConfiguration() {
+        return extractsConfiguration;
+    }
+
+    public void setExtractsConfiguration(ExtractsConfiguration extractsConfiguration) {
+        this.extractsConfiguration = extractsConfiguration;
     }
 
     public static class ImportConfiguration {
@@ -425,6 +438,109 @@ public class PaikkaConfiguration {
 
         public void setHistoryMergeThresholdSeconds(long historyMergeThresholdSeconds) {
             this.historyMergeThresholdSeconds = Math.max(0, historyMergeThresholdSeconds);
+        }
+    }
+
+    public static class ExtractsConfiguration {
+
+        private boolean enabled = false;
+        private String cacheDir = "./extract-cache";
+        private long maxCacheSizeGb = 20;
+        private int chunkSizeMb = 64;
+        private int maxQueueSize = 8;
+        private int buildsPerIpPerHour = 3;
+        private boolean trustCloudflareIp = false;
+        @Name("sync")
+        private SyncConfiguration sync = new SyncConfiguration();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getCacheDir() {
+            return cacheDir;
+        }
+
+        public void setCacheDir(String cacheDir) {
+            this.cacheDir = cacheDir;
+        }
+
+        public long getMaxCacheSizeGb() {
+            return maxCacheSizeGb;
+        }
+
+        public void setMaxCacheSizeGb(long maxCacheSizeGb) {
+            this.maxCacheSizeGb = Math.max(1, maxCacheSizeGb);
+        }
+
+        public int getChunkSizeMb() {
+            return chunkSizeMb;
+        }
+
+        public void setChunkSizeMb(int chunkSizeMb) {
+            this.chunkSizeMb = Math.clamp(chunkSizeMb, 1, 256);
+        }
+
+        public int getMaxQueueSize() {
+            return maxQueueSize;
+        }
+
+        public void setMaxQueueSize(int maxQueueSize) {
+            this.maxQueueSize = Math.max(1, maxQueueSize);
+        }
+
+        public int getBuildsPerIpPerHour() {
+            return buildsPerIpPerHour;
+        }
+
+        public void setBuildsPerIpPerHour(int buildsPerIpPerHour) {
+            this.buildsPerIpPerHour = Math.max(1, buildsPerIpPerHour);
+        }
+
+        public boolean isTrustCloudflareIp() {
+            return trustCloudflareIp;
+        }
+
+        public void setTrustCloudflareIp(boolean trustCloudflareIp) {
+            this.trustCloudflareIp = trustCloudflareIp;
+        }
+
+        public SyncConfiguration getSync() {
+            return sync;
+        }
+
+        public void setSync(SyncConfiguration sync) {
+            this.sync = sync == null ? new SyncConfiguration() : sync;
+        }
+    }
+
+    public static class SyncConfiguration {
+
+        private String sourceUrl = "";
+        private List<String> regions = new ArrayList<>();
+
+        public String getSourceUrl() {
+            return sourceUrl;
+        }
+
+        public void setSourceUrl(String sourceUrl) {
+            this.sourceUrl = sourceUrl == null ? "" : sourceUrl.trim();
+        }
+
+        public List<String> getRegions() {
+            return regions;
+        }
+
+        public void setRegions(List<String> regions) {
+            this.regions = regions == null ? new ArrayList<>() : new ArrayList<>(regions);
+        }
+
+        public boolean isConfigured() {
+            return !sourceUrl.isBlank() && regions.stream().anyMatch(r -> r != null && !r.isBlank());
         }
     }
 }
