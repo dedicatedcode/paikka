@@ -104,8 +104,9 @@ public class GeometryController {
                 osmId, dataVersion, date, history);
 
         String currentDataVersion = metadataService.getDataVersion();
-        if (!"unknown".equals(currentDataVersion) && !currentDataVersion.equals(dataVersion)) {
-            logger.warn("Requested geometry for old data version {}. Current version is {}. Returning 410 Gone.", dataVersion, currentDataVersion);
+        if (!"unknown".equals(currentDataVersion) && !metadataService.isDataVersionLoaded(dataVersion)) {
+            logger.warn("Requested geometry for old data version {}. Loaded versions: {}. Returning 410 Gone.",
+                    dataVersion, metadataService.getLoadedDataVersions());
             return ResponseEntity.status(HttpStatus.GONE).build();
         }
 

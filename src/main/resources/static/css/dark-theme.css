@@ -470,3 +470,167 @@ body.map-page #map {
     border-radius: 6px;
     box-shadow: 1px 1px 2px rgb(173, 173, 173);
 }
+
+/* Admin navigation & extracts management */
+.admin-nav {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+}
+
+.admin-nav a {
+    color: var(--text-secondary);
+    text-decoration: none;
+    font-size: 0.95rem;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+}
+
+.admin-nav a:hover {
+    color: var(--text-primary);
+    border-color: var(--border-color);
+}
+
+.admin-nav a.active {
+    color: var(--accent-primary);
+    border-color: var(--accent-primary);
+}
+
+.inline-form {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.controls-spacer {
+    flex: 1;
+}
+
+.section-block {
+    padding: 0 30px 25px 30px;
+}
+
+.section-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.section-header h2 {
+    margin: 0;
+    font-size: 1.4rem;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.metric-big {
+    font-size: 1.6rem;
+    font-weight: 600;
+    color: var(--accent-primary);
+    margin-bottom: 8px;
+}
+
+.metric-muted {
+    font-size: 1rem;
+    font-weight: 400;
+    color: var(--text-secondary);
+}
+
+.metric-sub {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+.text-error {
+    color: var(--error);
+}
+
+.progress-bar {
+    height: 8px;
+    background: var(--bg-tertiary);
+    border-radius: 4px;
+    overflow: hidden;
+    margin: 10px 0;
+}
+
+.progress-fill {
+    height: 100%;
+    background: var(--accent-primary);
+}
+
+.status-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+.status-building {
+    background: rgba(255, 152, 0, 0.2);
+    color: var(--warning);
+}
+
+.status-queued {
+    background: rgba(74, 158, 255, 0.2);
+    color: #4a9eff;
+}
+
+.status-failed {
+    background: rgba(244, 67, 54, 0.2);
+    color: var(--error);
+}
+
+.alert-banner {
+    margin: 20px 30px 0 30px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    font-size: 0.95rem;
+}
+
+.alert-info {
+    background: rgba(76, 175, 80, 0.15);
+    border: 1px solid rgba(76, 175, 80, 0.4);
+    color: var(--success);
+}
+
+.alert-error {
+    background: rgba(244, 67, 54, 0.15);
+    border: 1px solid rgba(244, 67, 54, 0.4);
+    color: var(--error);
+}
+
+.empty-state {
+    padding: 24px;
+    text-align: center;
+    color: var(--text-muted);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+
+.btn-danger {
+    background: rgba(244, 67, 54, 0.2);
+    color: var(--error);
+    border: 1px solid rgba(244, 67, 54, 0.5);
+    padding: 8px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 14px;
+}
+
+.btn-danger:hover {
+    background: rgba(244, 67, 54, 0.35);
+}
+
+.btn-small {
+    padding: 4px 10px;
+    font-size: 12px;
+}

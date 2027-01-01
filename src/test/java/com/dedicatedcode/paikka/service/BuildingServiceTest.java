@@ -22,6 +22,7 @@ import com.dedicatedcode.paikka.flatbuffers.BuildingList;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.EncodedGeometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.flatbuffers.FlatBufferBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,7 @@ class BuildingServiceTest {
     @TempDir
     Path dataDirectory;
 
+    private DataStoreManager dataStoreManager;
     private BuildingService buildingService;
 
     @BeforeEach
@@ -56,13 +58,14 @@ class BuildingServiceTest {
         rocksDbConfiguration.setBuildingsBlockCacheSizeMb(8);
         configuration.setRocksDbConfiguration(rocksDbConfiguration);
 
-        buildingService = new BuildingService(configuration, new S2Helper());
+        dataStoreManager = new DataStoreManager(configuration, new ObjectMapper());
+        buildingService = new BuildingService(configuration, new S2Helper(), dataStoreManager);
     }
 
     @AfterEach
     void tearDown() {
-        if (buildingService != null) {
-            buildingService.closeDatabase();
+        if (dataStoreManager != null) {
+            dataStoreManager.close();
         }
     }
 
