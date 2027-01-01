@@ -175,19 +175,26 @@ class ExtractEndToEndIntegrationTest {
         assertThat(uncachedManifest.headers().firstValue("Cache-Control")).contains("no-store");
         assertThat(uncachedManifest.body()).contains("not_cached");
 
-        // 3. Stale dataVersion returns 410 Gone; unknown OSM ID returns 404
+        // 3. Stale dataVersion returns 410 Gone; unknown OSM ID or unknown ISO code returns 404
         assertThat(sendGet(baseUrl + "/api/v1/extracts/19990101-000000/" + monacoOsmId + "/manifest.json").statusCode()).isEqualTo(410);
         assertThat(sendGet(baseUrl + "/api/v1/extracts/19990101-000000/cached").statusCode()).isEqualTo(410);
         assertThat(sendGet(baseUrl + "/api/v1/extracts/" + catalog.dataVersion() + "/999999999/manifest.json").statusCode()).isEqualTo(404);
+        assertThat(sendGet(baseUrl + "/api/v1/extracts/" + catalog.dataVersion() + "/ZZ/manifest.json").statusCode()).isEqualTo(404);
 
-        // 4. Download via real ExtractDownloader (triggers POST, polls, verifies SHA-256, unpacks)
+        // 4. Download via real ExtractDownloader using lowercase ISO country code alias ("mc")
         ExtractDownloader downloader = new ExtractDownloader(
                 objectMapper, httpClient, Duration.ofSeconds(60), Duration.ofMillis(100));
         ExtractDownloader.SyncResult firstSync = downloader.downloadExtracts(
-                baseUrl, List.of(String.valueOf(monacoOsmId)), consumerDataDir);
+                baseUrl, List.of("mc"), consumerDataDir);
         assertThat(firstSync.dataVersion()).isEqualTo("20260310-051652");
         assertThat(firstSync.downloadedRegions()).containsExactly(monacoOsmId);
         assertThat(firstSync.skippedRegions()).isEmpty();
+
+        // Country code alias also resolves directly on manifest and parts endpoints
+        HttpResponse<String> aliasManifestResp = sendGet(baseUrl + "/api/v1/extracts/" + catalog.dataVersion() + "/MC/manifest.json");
+        assertThat(aliasManifestResp.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readValue(aliasManifestResp.body(), ExtractManifest.class).osmId()).isEqualTo(monacoOsmId);
+        assertThat(sendGet(baseUrl + "/api/v1/extracts/" + catalog.dataVersion() + "/mc/parts/0.bin").statusCode()).isEqualTo(200);
 
         // 5. Verify cached endpoint now lists Monaco with exact size and manifestUrl
         HttpResponse<String> populatedCachedResp = sendGet(baseUrl + "/api/v1/extracts/" + catalog.dataVersion() + "/cached");
@@ -276,6 +283,8 @@ class ExtractEndToEndIntegrationTest {
         }
         assertThat(byId).containsKeys(1001L, 1011L, 1012L, 2001L, 7001L, 9999L);
         assertThat(byId).doesNotContainKey(8001L); // geometry-less boundary excluded
+        assertThat(byId).doesNotContainKey(1098L); // clipped border fragment (60% overlap) excluded
+        assertThat(byId).doesNotContainKey(1099L); // tiny clipped sliver (<10 km^2) excluded
 
         assertThat(byId.get(1001L).atomic()).isFalse();
         assertThat(byId.get(1001L).childOsmIds()).containsExactlyInAnyOrder(1011L, 1012L);
@@ -284,23 +293,25 @@ class ExtractEndToEndIntegrationTest {
         assertThat(byId.get(1011L).countryCode()).isEqualTo("AA");
         assertThat(byId.get(2001L).atomic()).isTrue();
 
-        // 2. Aggregate manifest for Alpha (1001) is immediately immutable 200 with children[] and no parts
-        HttpResponse<String> aggResp = sendGet(baseUrl + "/api/v1/extracts/" + dataVersion + "/1001/manifest.json");
+        // 2. Aggregate manifest for Alpha (1001 or alias "aa") is immediately immutable 200 with children[] and no parts
+        HttpResponse<String> aggResp = sendGet(baseUrl + "/api/v1/extracts/" + dataVersion + "/aa/manifest.json");
         assertThat(aggResp.statusCode()).isEqualTo(200);
         assertThat(aggResp.headers().firstValue("Cache-Control")).contains("public, max-age=31536000, immutable");
         ExtractManifest aggManifest = objectMapper.readValue(aggResp.body(), ExtractManifest.class);
+        assertThat(aggManifest.osmId()).isEqualTo(1001L);
         assertThat(aggManifest.aggregate()).isTrue();
         assertThat(aggManifest.parts()).isNull();
         assertThat(aggManifest.children()).extracting(c -> c.osmId()).containsExactlyInAnyOrder(1011L, 1012L);
 
         // Downloading parts on an aggregate region returns 404
         assertThat(sendGet(baseUrl + "/api/v1/extracts/" + dataVersion + "/1001/parts/0.bin").statusCode()).isEqualTo(404);
+        assertThat(sendGet(baseUrl + "/api/v1/extracts/" + dataVersion + "/AA/parts/0.bin").statusCode()).isEqualTo(404);
 
         // 3. Oversized atomic region (9999, > max-covering-area-km2=250000) is synchronously rejected with 422
         HttpResponse<String> oversizedResp = sendPost(baseUrl + "/api/v1/extracts/" + dataVersion + "/9999", "198.51.100.77");
         assertThat(oversizedResp.statusCode()).isEqualTo(422);
 
-        // 4. Triggering via downloader with country 1001 (aggregate) + 2001 (atomic) + 7001 (multi-polygon)
+        // 4. Triggering via downloader with country alias "aa" (aggregate, deduplicated with "1011") + "BB" (atomic) + 7001 (multi-polygon)
         // Use a dedicated CF IP for initial build triggers so loopback doesn't hit the test's 3/hr limit
         assertThat(sendPost(baseUrl + "/api/v1/extracts/" + dataVersion + "/1011", "198.51.100.10").statusCode()).isIn(200, 202);
         assertThat(sendPost(baseUrl + "/api/v1/extracts/" + dataVersion + "/1012", "198.51.100.10").statusCode()).isIn(200, 202);
@@ -310,7 +321,7 @@ class ExtractEndToEndIntegrationTest {
         ExtractDownloader downloader = new ExtractDownloader(
                 objectMapper, httpClient, Duration.ofSeconds(60), Duration.ofMillis(100));
         ExtractDownloader.SyncResult sync = downloader.downloadExtracts(
-                baseUrl, List.of("1001", "2001", "7001"), consumerDataDir);
+                baseUrl, List.of("aa", "1011", "BB", "7001"), consumerDataDir);
         assertThat(sync.downloadedRegions()).containsExactlyInAnyOrder(1011L, 1012L, 2001L, 7001L);
 
         // Country 1001 itself is NOT materialized as a directory; its two atomic states are
@@ -551,6 +562,10 @@ class ExtractEndToEndIntegrationTest {
             boundariesDb.put(s2.longToByteArray(1011L), buildBoundary(1011L, 4, "Alpha North", "", 10.0, 48.5, 11.0, 49.0));
             boundariesDb.put(s2.longToByteArray(1012L), buildBoundary(1012L, 4, "Alpha South", "", 10.0, 48.0, 11.0, 48.5));
             boundariesDb.put(s2.longToByteArray(1002L), buildBoundary(1002L, 8, "Alpha City", "", 10.45, 48.55, 10.55, 48.65));
+            // Clipped foreign border fragment overlapping AA by only 60% (interior point lands in AA) -> must NOT attach to AA
+            boundariesDb.put(s2.longToByteArray(1098L), buildBoundary(1098L, 4, "Clipped Border Fragment", "", 9.6, 48.1, 10.6, 48.4));
+            // Tiny clipped border sliver (< 10 km^2) inside AA -> must be excluded
+            boundariesDb.put(s2.longToByteArray(1099L), buildBoundary(1099L, 4, "Tiny Border Sliver", "", 10.01, 48.01, 10.02, 48.02));
 
             // Micro-country BB (2001) without level-4 subdivisions -> atomic level-2
             boundariesDb.put(s2.longToByteArray(2001L), buildBoundary(2001L, 2, "Beta", "BB", 13.0, 52.0, 13.2, 52.2));

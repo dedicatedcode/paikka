@@ -50,18 +50,22 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Client for downloading, verifying, and unpacking chunked regional extracts from a
- * Paikka server into {@code <dataDir>/extracts/<osmId>/}. Supports both atomic regions
- * and aggregate country regions (recursively expanding {@code children[]}).
+ * Paikka server into {@code <dataDir>/extracts/<osmId>/}. Accepts numeric OSM relation IDs
+ * or case-insensitive ISO 3166-1 alpha-2 country codes (e.g. {@code DE}) and recursively
+ * expands aggregate countries ({@code children[]}) into their atomic packs.
  */
 public class ExtractDownloader {
 
     private static final Logger logger = LoggerFactory.getLogger(ExtractDownloader.class);
+    private static final Pattern ISO_ALPHA2 = Pattern.compile("^[A-Z]{2}$");
     private static final int MAX_PART_ATTEMPTS = 3;
     private static final Duration DEFAULT_MAX_BUILD_WAIT = Duration.ofMinutes(30);
     private static final Duration DEFAULT_POLL_FALLBACK = Duration.ofSeconds(10);
@@ -102,9 +106,9 @@ public class ExtractDownloader {
                                        Runnable onRegionInstalled)
             throws IOException, InterruptedException {
         String baseUrl = normalizeBaseUrl(sourceUrl);
-        Set<Long> requestedIds = parseRegionIds(rawRegionIds);
-        if (requestedIds.isEmpty()) {
-            throw new IllegalArgumentException("At least one region OSM ID must be specified");
+        List<String> requestedTokens = parseRegionTokens(rawRegionIds);
+        if (requestedTokens.isEmpty()) {
+            throw new IllegalArgumentException("At least one region ID (OSM relation ID or ISO country code) must be specified");
         }
 
         ExtractCatalog catalog = fetchCatalog(baseUrl);
@@ -113,14 +117,37 @@ public class ExtractDownloader {
         }
 
         Map<Long, RegionSummary> regionsById = new HashMap<>();
+        Map<String, RegionSummary> countriesByCode = new HashMap<>();
         if (catalog.regions() != null) {
             for (RegionSummary region : catalog.regions()) {
                 regionsById.put(region.osmId(), region);
+                if (region.adminLevel() == 2 && region.countryCode() != null && !region.countryCode().isBlank()) {
+                    String code = region.countryCode().trim().toUpperCase(Locale.ROOT);
+                    if (ISO_ALPHA2.matcher(code).matches()) {
+                        RegionSummary existing = countriesByCode.get(code);
+                        if (existing == null || region.areaKm2() > existing.areaKm2()) {
+                            countriesByCode.put(code, region);
+                        }
+                    }
+                }
             }
         }
-        for (long osmId : requestedIds) {
-            if (!regionsById.containsKey(osmId)) {
-                throw new IllegalArgumentException("Region OSM ID " + osmId + " is not available on " + baseUrl);
+
+        Set<Long> requestedIds = new LinkedHashSet<>();
+        for (String token : requestedTokens) {
+            String upper = token.toUpperCase(Locale.ROOT);
+            if (ISO_ALPHA2.matcher(upper).matches()) {
+                RegionSummary country = countriesByCode.get(upper);
+                if (country == null) {
+                    throw new IllegalArgumentException("Country code '" + token + "' is not available on " + baseUrl);
+                }
+                requestedIds.add(country.osmId());
+            } else {
+                long osmId = Long.parseLong(token);
+                if (!regionsById.containsKey(osmId)) {
+                    throw new IllegalArgumentException("Region OSM ID " + osmId + " is not available on " + baseUrl);
+                }
+                requestedIds.add(osmId);
             }
         }
 
@@ -429,10 +456,10 @@ public class ExtractDownloader {
         return trimmed;
     }
 
-    private static Set<Long> parseRegionIds(List<String> rawRegionIds) {
-        Set<Long> ids = new LinkedHashSet<>();
+    private static List<String> parseRegionTokens(List<String> rawRegionIds) {
+        List<String> tokens = new ArrayList<>();
         if (rawRegionIds == null) {
-            return ids;
+            return tokens;
         }
         for (String raw : rawRegionIds) {
             if (raw == null || raw.isBlank()) {
@@ -443,19 +470,25 @@ public class ExtractDownloader {
                 if (trimmed.isEmpty()) {
                     continue;
                 }
+                String upper = trimmed.toUpperCase(Locale.ROOT);
+                if (ISO_ALPHA2.matcher(upper).matches()) {
+                    tokens.add(upper);
+                    continue;
+                }
                 long osmId;
                 try {
                     osmId = Long.parseLong(trimmed);
                 } catch (NumberFormatException e) {
-                    throw new IllegalArgumentException("Invalid region OSM ID '" + trimmed + "' (expected positive numeric OSM relation ID)", e);
+                    throw new IllegalArgumentException(
+                            "Invalid region ID '" + trimmed + "' (expected positive OSM relation ID or 2-letter ISO country code)", e);
                 }
                 if (osmId <= 0L) {
                     throw new IllegalArgumentException("Invalid region OSM ID '" + trimmed + "' (must be positive)");
                 }
-                ids.add(osmId);
+                tokens.add(trimmed);
             }
         }
-        return ids;
+        return tokens;
     }
 
     private static MessageDigest newSha256() {

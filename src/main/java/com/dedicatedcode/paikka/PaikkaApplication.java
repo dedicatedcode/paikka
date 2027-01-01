@@ -204,9 +204,9 @@ public class PaikkaApplication implements CommandLineRunner {
         System.out.println("     All specified PBF files are processed.");
 
         System.out.println("\n  4. Download Extracts Mode (requires --download-extracts flag):");
-        System.out.println("     Downloads and unpacks one or more regional extracts (by OSM relation ID) from an upstream Paikka server.");
+        System.out.println("     Downloads and unpacks regional extracts (by OSM relation ID or ISO country code) from an upstream Paikka server.");
         System.out.println("     Example:");
-        System.out.println("       java -jar paikka.jar --download-extracts 51477,62422 --extract-source https://geo.dedicatedcode.com --data-dir /data");
+        System.out.println("       java -jar paikka.jar --download-extracts DE,62422 --extract-source https://geo.dedicatedcode.com --data-dir /data");
 
         System.out.println("\nImport Mode Options:");
         System.out.println("  --import                  Enable standard import mode (required for data import)");
@@ -251,7 +251,7 @@ public class PaikkaApplication implements CommandLineRunner {
             String arg = args[i];
             if ("--download-extracts".equals(arg)) {
                 if (i + 1 >= args.length) {
-                    logger.error("Missing --download-extracts value (expected comma-separated OSM relation IDs, e.g. 51477,62422)");
+                    logger.error("Missing --download-extracts value (expected comma-separated OSM relation IDs or ISO country codes, e.g. DE,62422)");
                     System.exit(1);
                 }
                 regions.add(args[++i]);

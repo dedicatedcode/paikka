@@ -39,8 +39,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Serves the precomputed regional extract catalog from {@code <dataDir>/extract_catalog.json}.
@@ -52,11 +54,13 @@ import java.util.Optional;
 public class RegionCatalogService {
 
     private static final Logger logger = LoggerFactory.getLogger(RegionCatalogService.class);
+    private static final Pattern ISO_ALPHA2 = Pattern.compile("^[A-Z]{2}$");
 
     private final PaikkaConfiguration config;
     private final ObjectMapper objectMapper;
 
     private volatile Map<Long, RegionInfo> regionsByOsmId = Collections.emptyMap();
+    private volatile Map<String, RegionInfo> countriesByCode = Collections.emptyMap();
     private volatile String generatedAt;
     private volatile boolean catalogLoaded = false;
 
@@ -79,6 +83,7 @@ public class RegionCatalogService {
             logger.warn("Extract catalog file not found at {}; extract endpoints will return 503 until generated during import",
                     catalogPath);
             this.regionsByOsmId = Collections.emptyMap();
+            this.countriesByCode = Collections.emptyMap();
             this.generatedAt = null;
             this.catalogLoaded = false;
             return;
@@ -88,14 +93,25 @@ public class RegionCatalogService {
         try (InputStream in = Files.newInputStream(catalogPath)) {
             StoredExtractCatalog stored = objectMapper.readValue(in, StoredExtractCatalog.class);
             Map<Long, RegionInfo> indexed = new LinkedHashMap<>();
+            Map<String, RegionInfo> byCode = new LinkedHashMap<>();
             if (stored.regions() != null) {
                 for (RegionInfo region : stored.regions()) {
                     if (region != null && region.osmId() > 0L) {
                         indexed.put(region.osmId(), region);
+                        if (region.adminLevel() == 2 && region.countryCode() != null && !region.countryCode().isBlank()) {
+                            String code = region.countryCode().trim().toUpperCase(Locale.ROOT);
+                            if (ISO_ALPHA2.matcher(code).matches()) {
+                                RegionInfo existing = byCode.get(code);
+                                if (existing == null || region.areaKm2() > existing.areaKm2()) {
+                                    byCode.put(code, region);
+                                }
+                            }
+                        }
                     }
                 }
             }
             this.regionsByOsmId = Collections.unmodifiableMap(indexed);
+            this.countriesByCode = Collections.unmodifiableMap(byCode);
             this.generatedAt = stored.generatedAt();
             this.catalogLoaded = true;
             logger.info("Loaded extract catalog ({} regions) from {} in {} ms",
@@ -103,6 +119,7 @@ public class RegionCatalogService {
         } catch (IOException e) {
             logger.error("Failed to load extract catalog from {}: {}", catalogPath, e.getMessage());
             this.regionsByOsmId = Collections.emptyMap();
+            this.countriesByCode = Collections.emptyMap();
             this.generatedAt = null;
             this.catalogLoaded = false;
         }
@@ -121,6 +138,27 @@ public class RegionCatalogService {
             return Optional.empty();
         }
         return Optional.ofNullable(regionsByOsmId.get(osmId));
+    }
+
+    /**
+     * Resolves a region by either its numeric OSM relation ID or a case-insensitive
+     * ISO 3166-1 alpha-2 country code (e.g. {@code "DE"} or {@code "de"}).
+     */
+    public Optional<RegionInfo> findRegion(String rawRegionId) {
+        if (rawRegionId == null || rawRegionId.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmed = rawRegionId.trim();
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (ISO_ALPHA2.matcher(upper).matches()) {
+            return Optional.ofNullable(countriesByCode.get(upper));
+        }
+        try {
+            long osmId = Long.parseLong(trimmed);
+            return findRegion(osmId);
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
     }
 
     public ExtractManifest buildAggregateManifest(String dataVersion, RegionInfo region, boolean historyEnabled) {

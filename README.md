@@ -107,9 +107,9 @@ See [Historical Data (Point-in-Time History)](#historical-data-point-in-time-his
 - `GET /api/v1/extracts` - List all available regional extracts (countries & states, keyed by OSM relation ID) and current `dataVersion` (when `EXTRACTS_ENABLED=true`)
 - `GET /api/v1/extracts/cached` - List already built/cached atomic extracts for the current `dataVersion` (with exact byte sizes and manifest URLs)
 - `GET /api/v1/extracts/{dataVersion}/cached` - List already built/cached atomic extracts for a specific `dataVersion`
-- `GET /api/v1/extracts/{dataVersion}/{osmId}/manifest.json` - Retrieve chunk manifest (for atomic regions) or child aggregation manifest (for countries with state subdivisions)
-- `POST /api/v1/extracts/{dataVersion}/{osmId}` - Trigger on-the-fly generation of an uncached atomic regional extract
-- `GET /api/v1/extracts/{dataVersion}/{osmId}/parts/{index}.bin` - Download an immutable 64 MB extract chunk
+- `GET /api/v1/extracts/{dataVersion}/{regionId}/manifest.json` - Retrieve chunk manifest (for atomic regions) or child aggregation manifest (for countries with state subdivisions). `{regionId}` accepts a numeric OSM relation ID or a case-insensitive ISO 3166-1 alpha-2 country code (e.g. `DE`)
+- `POST /api/v1/extracts/{dataVersion}/{regionId}` - Trigger on-the-fly generation of an uncached atomic regional extract
+- `GET /api/v1/extracts/{dataVersion}/{regionId}/parts/{index}.bin` - Download an immutable 64 MB extract chunk
 
 ### Web Interface
 - `GET /` - About page with project information
@@ -416,7 +416,7 @@ When running with Docker, you can configure the service using environment variab
 | `EXTRACTS_MIN_SUBDIVISION_AREA_KM2` | Minimum country area (km²) to subdivide into state-level atomic extracts | `10000.0` |
 | `EXTRACTS_MIN_SUBDIVISION_COVERAGE_RATIO` | Minimum fraction of country area covered by level-4 children to subdivide | `0.5` |
 | `EXTRACT_SOURCE_URL` | Upstream Paikka URL to auto-sync regional extracts from on startup | _(empty)_ |
-| `EXTRACT_REGIONS` | Comma-separated OSM relation IDs to auto-sync (e.g. `51477,62422`) | _(empty)_ |
+| `EXTRACT_REGIONS` | Comma-separated OSM relation IDs or ISO 3166-1 alpha-2 country codes to auto-sync (e.g. `DE,62422`) | _(empty)_ |
 | `APP_LOG_LEVEL` | Log level for the application (`DEBUG`, `INFO`, `WARN`, `ERROR`) | `INFO` |
 | `ROOT_LOG_LEVEL` | Root log level | `WARN` |
 
@@ -735,11 +735,11 @@ EXTRACTS_TRUST_CLOUDFLARE_IP=true
 
 PAIKKA can load one or more regional extracts side by side from `<DATA_DIR>/extracts/<OSM_ID>/` while sharing a single set of RocksDB block caches (constant memory regardless of how many regions are loaded; when loading dozens of state packs, ensure the container file-descriptor limit `ulimit -n` is at least `4096`).
 
-Requesting an aggregate country OSM ID (e.g. `51477` for Germany) automatically expands and downloads its atomic state packs, or you can request individual state OSM IDs directly (e.g. `62422` for Bayern):
+Requesting an aggregate country by its OSM ID or ISO country code (e.g. `DE` or `51477` for Germany) automatically expands and downloads all of its atomic state packs, or you can request individual state OSM IDs directly (e.g. `62422` for Berlin):
 
 **Option 1 — CLI download:**
 ```bash
-java -jar paikka-app.jar --download-extracts 51477,62422 \
+java -jar paikka-app.jar --download-extracts DE,62422 \
   --extract-source https://geo.dedicatedcode.com \
   --data-dir /path/to/data
 ```
@@ -751,7 +751,7 @@ docker run -d \
   -v /path/to/stats:/stats \
   -p 8080:8080 \
   -e EXTRACT_SOURCE_URL=https://geo.dedicatedcode.com \
-  -e EXTRACT_REGIONS=51477,62422 \
+  -e EXTRACT_REGIONS=DE,62422 \
   dedicatedcode/paikka:latest
 ```
 

@@ -163,21 +163,22 @@ public class ExtractController {
                 .body(new CachedExtractList(dataVersion, summaries));
     }
 
-    @GetMapping(value = "/{dataVersion}/{osmId}/manifest.json", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = "/{dataVersion}/{regionId}/manifest.json", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> getManifest(@PathVariable String dataVersion,
-                                         @PathVariable long osmId) {
+                                         @PathVariable String regionId) {
         ResponseEntity<?> versionError = checkVersionAndCatalog(dataVersion);
         if (versionError != null) {
             return versionError;
         }
 
-        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(regionId);
         if (regionOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, "public, max-age=300")
-                    .body(Map.of("error", "Unknown region OSM ID: " + osmId));
+                    .body(Map.of("error", "Unknown region ID: " + regionId));
         }
         RegionInfo region = regionOpt.get();
+        long osmId = region.osmId();
 
         if (!region.atomic()) {
             ExtractManifest aggregateManifest = catalogService.buildAggregateManifest(
@@ -227,22 +228,23 @@ public class ExtractController {
                         null));
     }
 
-    @PostMapping(value = "/{dataVersion}/{osmId}", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(value = "/{dataVersion}/{regionId}", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> triggerExtract(@PathVariable String dataVersion,
-                                            @PathVariable long osmId,
+                                            @PathVariable String regionId,
                                             HttpServletRequest request) {
         ResponseEntity<?> versionError = checkVersionAndCatalog(dataVersion);
         if (versionError != null) {
             return versionError;
         }
 
-        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(regionId);
         if (regionOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
-                    .body(Map.of("error", "Unknown region OSM ID: " + osmId));
+                    .body(Map.of("error", "Unknown region ID: " + regionId));
         }
         RegionInfo region = regionOpt.get();
+        long osmId = region.osmId();
 
         // Aggregate regions need no build and do not consume per-IP build quota
         if (!region.atomic()) {
@@ -294,10 +296,10 @@ public class ExtractController {
         };
     }
 
-    @GetMapping(value = "/{dataVersion}/{osmId}/parts/{partIndex}.bin",
+    @GetMapping(value = "/{dataVersion}/{regionId}/parts/{partIndex}.bin",
             produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public ResponseEntity<StreamingResponseBody> downloadPart(@PathVariable String dataVersion,
-                                                              @PathVariable long osmId,
+                                                              @PathVariable String regionId,
                                                               @PathVariable int partIndex) {
         String currentVersion = metadataService.getDataVersion();
         if ("unknown".equals(currentVersion) || !catalogService.isCatalogLoaded()) {
@@ -311,12 +313,13 @@ public class ExtractController {
                     .build();
         }
 
-        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(regionId);
         if (regionOpt.isEmpty() || !regionOpt.get().atomic()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                     .build();
         }
+        long osmId = regionOpt.get().osmId();
 
         Optional<ExtractManifest> manifestOpt = cacheManager.getManifest(dataVersion, osmId);
         Optional<Path> archiveOpt = cacheManager.getArchivePath(dataVersion, osmId);

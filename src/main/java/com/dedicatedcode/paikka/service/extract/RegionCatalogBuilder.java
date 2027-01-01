@@ -25,11 +25,8 @@ import com.dedicatedcode.paikka.service.extract.ExtractModels.StoredExtractCatal
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.geometry.S2Polygon;
-import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
-import org.locationtech.jts.geom.GeometryFactory;
-import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.prep.PreparedGeometry;
 import org.locationtech.jts.geom.prep.PreparedGeometryFactory;
 import org.rocksdb.Options;
@@ -61,17 +58,19 @@ import java.util.regex.Pattern;
  * <p>
  * Indexes only {@code admin_level=2} (ISO 3166-1 alpha-2 countries) and {@code admin_level=4}
  * (states/provinces) boundaries that have valid S2-convertible geometry, resolves level-4 to
- * level-2 parent containment spatially, and marks countries with sufficient level-4 subdivisions
- * as aggregate regions while keeping micro-states and undivided countries atomic.
+ * level-2 parent containment by best area overlap, and marks countries with sufficient level-4
+ * subdivisions as aggregate regions while keeping micro-states and undivided countries atomic.
  */
 public final class RegionCatalogBuilder {
 
     public static final int SCHEMA_VERSION = 1;
     public static final double EARTH_RADIUS_KM = 6371.0088;
+    private static final double MIN_PARENT_OVERLAP_RATIO = 0.80;
+    private static final double MIN_PARENT_OVERLAP_MARGIN = 0.20;
+    private static final double MIN_LEVEL4_AREA_KM2 = 10.0;
 
     private static final Logger logger = LoggerFactory.getLogger(RegionCatalogBuilder.class);
     private static final Pattern ISO_ALPHA2 = Pattern.compile("^[A-Z]{2}$");
-    private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
 
     private RegionCatalogBuilder() {
     }
@@ -174,20 +173,27 @@ public final class RegionCatalogBuilder {
                 }
 
                 double areaKm2 = computeAreaKm2(s2Polygons);
-                List<Double> bounds = resolveBounds(boundary, jtsGeom);
+                if (level == 4 && areaKm2 < MIN_LEVEL4_AREA_KM2) {
+                    continue;
+                }
+
+                Geometry cleanGeom = normalizeGeometry(jtsGeom);
+                if (cleanGeom == null || cleanGeom.isEmpty()) {
+                    continue;
+                }
+
+                List<Double> bounds = resolveBounds(boundary, cleanGeom);
                 String name = resolveName(boundary, isoCode, osmId);
 
                 if (level == 2) {
-                    PreparedGeometry prepared = PreparedGeometryFactory.prepare(jtsGeom);
-                    countries.add(new CountryCandidate(osmId, name, isoCode, bounds, areaKm2, prepared));
+                    PreparedGeometry prepared = PreparedGeometryFactory.prepare(cleanGeom);
+                    countries.add(new CountryCandidate(osmId, name, isoCode, bounds, areaKm2, cleanGeom, prepared));
                 } else {
-                    Point interior = resolveInteriorPoint(jtsGeom, bounds);
-                    states.add(new StateCandidate(osmId, name, bounds, areaKm2, interior));
+                    states.add(new StateCandidate(osmId, name, bounds, areaKm2, cleanGeom, cleanGeom.getArea()));
                 }
             }
         }
 
-        // Prefer larger countries first if two level-2 boundaries ever overlap on an interior point
         countries.sort(Comparator.comparingDouble(CountryCandidate::areaKm2).reversed()
                 .thenComparingLong(CountryCandidate::osmId));
 
@@ -195,7 +201,7 @@ public final class RegionCatalogBuilder {
         List<StateCandidate> orphanStates = new ArrayList<>();
 
         for (StateCandidate state : states) {
-            CountryCandidate parent = findContainingCountry(state.interiorPoint(), countries);
+            CountryCandidate parent = findContainingCountry(state, countries);
             if (parent != null) {
                 childrenByCountry.computeIfAbsent(parent.osmId(), ignored -> new ArrayList<>()).add(state);
             } else {
@@ -267,20 +273,24 @@ public final class RegionCatalogBuilder {
             }
         }
 
-        // Keep standalone level-4 boundaries from partial regional imports where no level-2 country was present
-        for (StateCandidate orphan : orphanStates) {
-            result.add(new RegionInfo(
-                    orphan.osmId(),
-                    orphan.name(),
-                    4,
-                    null,
-                    null,
-                    true,
-                    List.of(),
-                    orphan.bounds(),
-                    roundArea(orphan.areaKm2())
-            ));
-            atomicCount++;
+        // Only emit standalone level-4 regions when no level-2 country boundaries exist in the dataset
+        // (e.g. a single-state PBF import). When countries are present, unmatched level-4 geometries
+        // are clipped neighboring-country border fragments and must not pollute the catalog.
+        if (countries.isEmpty()) {
+            for (StateCandidate orphan : orphanStates) {
+                result.add(new RegionInfo(
+                        orphan.osmId(),
+                        orphan.name(),
+                        4,
+                        null,
+                        null,
+                        true,
+                        List.of(),
+                        orphan.bounds(),
+                        roundArea(orphan.areaKm2())
+                ));
+                atomicCount++;
+            }
         }
 
         result.sort(Comparator
@@ -295,22 +305,78 @@ public final class RegionCatalogBuilder {
         return new StoredExtractCatalog(SCHEMA_VERSION, Instant.now().toString(), List.copyOf(result));
     }
 
-    private static CountryCandidate findContainingCountry(Point point, List<CountryCandidate> countries) {
-        if (point == null || point.isEmpty()) {
+    /**
+     * Resolves the parent country for a level-4 state by maximum fractional area overlap.
+     * Requires at least {@value #MIN_PARENT_OVERLAP_RATIO} of the state's geometry area to fall
+     * inside the winning country so clipped cross-border fragments from partial PBF extracts are
+     * never attached to a neighboring country.
+     */
+    private static CountryCandidate findContainingCountry(StateCandidate state, List<CountryCandidate> countries) {
+        if (state.jtsArea() <= 0.0 || countries.isEmpty()) {
             return null;
         }
-        double x = point.getX();
-        double y = point.getY();
+        Envelope stateEnv = state.geometry().getEnvelopeInternal();
+        CountryCandidate bestCountry = null;
+        double bestOverlap = 0.0;
+        double secondBestOverlap = 0.0;
+
         for (CountryCandidate country : countries) {
-            List<Double> b = country.bounds();
-            if (b.size() == 4 && (x < b.get(0) || x > b.get(2) || y < b.get(1) || y > b.get(3))) {
+            if (!country.geometry().getEnvelopeInternal().intersects(stateEnv)) {
                 continue;
             }
-            if (country.preparedGeometry().covers(point)) {
-                return country;
+            if (!country.preparedGeometry().intersects(state.geometry())) {
+                continue;
+            }
+            double overlap;
+            if (country.preparedGeometry().covers(state.geometry())) {
+                overlap = 1.0;
+            } else {
+                double intersectionArea = safeIntersectionArea(state.geometry(), country.geometry());
+                overlap = intersectionArea / state.jtsArea();
+            }
+            if (overlap > bestOverlap) {
+                secondBestOverlap = bestOverlap;
+                bestOverlap = overlap;
+                bestCountry = country;
+            } else if (overlap > secondBestOverlap) {
+                secondBestOverlap = overlap;
             }
         }
-        return null;
+
+        if (bestOverlap < MIN_PARENT_OVERLAP_RATIO) {
+            return null;
+        }
+        if ((bestOverlap - secondBestOverlap) < MIN_PARENT_OVERLAP_MARGIN) {
+            return null;
+        }
+        return bestCountry;
+    }
+
+    private static double safeIntersectionArea(Geometry a, Geometry b) {
+        try {
+            return a.intersection(b).getArea();
+        } catch (RuntimeException first) {
+            try {
+                return a.buffer(0).intersection(b.buffer(0)).getArea();
+            } catch (RuntimeException second) {
+                return 0.0;
+            }
+        }
+    }
+
+    private static Geometry normalizeGeometry(Geometry geometry) {
+        if (geometry == null || geometry.isEmpty()) {
+            return null;
+        }
+        if (geometry.isValid()) {
+            return geometry;
+        }
+        try {
+            Geometry fixed = geometry.buffer(0);
+            return fixed != null && !fixed.isEmpty() ? fixed : geometry;
+        } catch (RuntimeException e) {
+            return geometry;
+        }
     }
 
     private static Geometry decodeGeometry(com.dedicatedcode.paikka.flatbuffers.Geometry fbGeom) {
@@ -370,36 +436,13 @@ public final class RegionCatalogBuilder {
         return isoCode != null ? isoCode : String.valueOf(osmId);
     }
 
-    private static Point resolveInteriorPoint(Geometry geometry, List<Double> bounds) {
-        try {
-            Point p = geometry.getInteriorPoint();
-            if (p != null && !p.isEmpty()) {
-                return p;
-            }
-        } catch (Exception ignored) {
-        }
-        try {
-            Point c = geometry.getCentroid();
-            if (c != null && !c.isEmpty()) {
-                return c;
-            }
-        } catch (Exception ignored) {
-        }
-        if (bounds.size() == 4) {
-            return GEOMETRY_FACTORY.createPoint(new Coordinate(
-                    (bounds.get(0) + bounds.get(2)) / 2.0,
-                    (bounds.get(1) + bounds.get(3)) / 2.0
-            ));
-        }
-        return null;
-    }
-
     private record CountryCandidate(
             long osmId,
             String name,
             String countryCode,
             List<Double> bounds,
             double areaKm2,
+            Geometry geometry,
             PreparedGeometry preparedGeometry
     ) {
     }
@@ -409,7 +452,8 @@ public final class RegionCatalogBuilder {
             String name,
             List<Double> bounds,
             double areaKm2,
-            Point interiorPoint
+            Geometry geometry,
+            double jtsArea
     ) {
     }
 }
