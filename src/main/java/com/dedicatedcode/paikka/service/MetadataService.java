@@ -165,8 +165,14 @@ public class MetadataService {
         metadataMap.put("geometryFormat", metadata.geometryFormat() != null ? metadata.geometryFormat() : "wkb");
         metadataMap.put("historyEnabled", isHistoryAvailable());
         metadataMap.put("historySchemaVersion", metadata.historySchemaVersion() != null ? metadata.historySchemaVersion() : 0);
-        if (metadata.regionCode() != null && loadedDatasetMetadata.size() <= 1) {
-            metadataMap.put("regionCode", metadata.regionCode());
+        if (metadata.regionOsmId() != null && loadedDatasetMetadata.size() <= 1) {
+            metadataMap.put("regionOsmId", metadata.regionOsmId());
+            if (metadata.regionAdminLevel() != null) {
+                metadataMap.put("regionAdminLevel", metadata.regionAdminLevel());
+            }
+            if (metadata.countryCode() != null) {
+                metadataMap.put("countryCode", metadata.countryCode());
+            }
             if (metadata.regionName() != null) {
                 metadataMap.put("regionName", metadata.regionName());
             }
@@ -174,11 +180,17 @@ public class MetadataService {
 
         List<Map<String, Object>> regions = new ArrayList<>();
         for (PaikkaMetadata item : loadedDatasetMetadata) {
-            if (item.regionCode() != null) {
+            if (item.regionOsmId() != null) {
                 Map<String, Object> region = new LinkedHashMap<>();
-                region.put("code", item.regionCode());
+                region.put("osmId", item.regionOsmId());
                 if (item.regionName() != null) {
                     region.put("name", item.regionName());
+                }
+                if (item.regionAdminLevel() != null) {
+                    region.put("adminLevel", item.regionAdminLevel());
+                }
+                if (item.countryCode() != null) {
+                    region.put("countryCode", item.countryCode());
                 }
                 region.put("dataVersion", item.dataVersion());
                 region.put("importTimestamp", item.importTimestamp());

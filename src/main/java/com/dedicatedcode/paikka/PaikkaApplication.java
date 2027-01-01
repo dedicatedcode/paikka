@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
+import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 import java.nio.file.Paths;
@@ -76,7 +77,7 @@ public class PaikkaApplication implements CommandLineRunner {
                     logger.info("Historical import mode enabled");
                 }
             }
-            app.setWebApplicationType(org.springframework.boot.WebApplicationType.NONE);
+            app.setWebApplicationType(WebApplicationType.NONE);
             System.setProperty("paikka.import-mode", "true");
             app.run(args);
         } else {
@@ -102,7 +103,7 @@ public class PaikkaApplication implements CommandLineRunner {
     }
 
     @Override
-    public void run(String... args) throws Exception {
+    public void run(String... args) {
         boolean isImportMode = false;
         boolean isBoundaryImportMode = false;
         List<String> pbfFiles = new ArrayList<>();
@@ -203,9 +204,9 @@ public class PaikkaApplication implements CommandLineRunner {
         System.out.println("     All specified PBF files are processed.");
 
         System.out.println("\n  4. Download Extracts Mode (requires --download-extracts flag):");
-        System.out.println("     Downloads and unpacks one or more country extracts from an upstream Paikka server.");
+        System.out.println("     Downloads and unpacks one or more regional extracts (by OSM relation ID) from an upstream Paikka server.");
         System.out.println("     Example:");
-        System.out.println("       java -jar paikka.jar --download-extracts DE,AT,CH --extract-source https://geo.dedicatedcode.com --data-dir /data");
+        System.out.println("       java -jar paikka.jar --download-extracts 51477,62422 --extract-source https://geo.dedicatedcode.com --data-dir /data");
 
         System.out.println("\nImport Mode Options:");
         System.out.println("  --import                  Enable standard import mode (required for data import)");
@@ -250,7 +251,7 @@ public class PaikkaApplication implements CommandLineRunner {
             String arg = args[i];
             if ("--download-extracts".equals(arg)) {
                 if (i + 1 >= args.length) {
-                    logger.error("Missing --download-extracts value (expected comma-separated ISO country codes, e.g. DE,AT,CH)");
+                    logger.error("Missing --download-extracts value (expected comma-separated OSM relation IDs, e.g. 51477,62422)");
                     System.exit(1);
                 }
                 regions.add(args[++i]);

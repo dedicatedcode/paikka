@@ -21,19 +21,11 @@ import com.dedicatedcode.paikka.dto.POIResponse;
 import com.dedicatedcode.paikka.flatbuffers.*;
 import com.dedicatedcode.paikka.service.geometry.EncodedGeometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
-import com.dedicatedcode.paikka.service.history.EntityKey;
-import com.dedicatedcode.paikka.service.history.HistoryDateParser;
-import com.dedicatedcode.paikka.service.history.HistoryEntry;
-import com.dedicatedcode.paikka.service.history.HistoryMode;
-import com.dedicatedcode.paikka.service.history.HistoryTimelineMerger;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PreDestroy;
+import com.dedicatedcode.paikka.service.history.*;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBReader;
-import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
@@ -55,9 +47,7 @@ public class ReverseGeocodingService {
     private final S2Helper s2Helper;
     private final BuildingService buildingService;
     private final DataStoreManager dataStoreManager;
-    private final boolean ownsDataStoreManager;
 
-    @Autowired
     public ReverseGeocodingService(PaikkaConfiguration config,
                                    S2Helper s2Helper,
                                    BuildingService buildingService,
@@ -66,27 +56,6 @@ public class ReverseGeocodingService {
         this.s2Helper = s2Helper;
         this.buildingService = buildingService;
         this.dataStoreManager = dataStoreManager;
-        this.ownsDataStoreManager = false;
-    }
-
-    public ReverseGeocodingService(PaikkaConfiguration config, S2Helper s2Helper, BuildingService buildingService) {
-        this.config = config;
-        this.s2Helper = s2Helper;
-        this.buildingService = buildingService;
-        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
-        this.ownsDataStoreManager = true;
-    }
-
-    public synchronized void reloadDatabase() {
-        logger.info("Reloading POI shards database...");
-        dataStoreManager.reload();
-    }
-
-    @PreDestroy
-    public synchronized void closeDatabase() {
-        if (ownsDataStoreManager) {
-            dataStoreManager.close();
-        }
     }
 
     public List<POIResponse> findNearbyPOIs(double lat, double lon, String lang, int limit,
@@ -185,16 +154,13 @@ public class ReverseGeocodingService {
             logger.debug("Final result: {} POIs found from {} searched shards", results.size(), searchedShards.size());
             return results;
 
-        } catch (RocksDBException e) {
-            logger.error("RocksDB error during reverse geocoding for lat={}, lon={}", lat, lon, e);
-            throw new RuntimeException("Database error during reverse geocoding", e);
         } catch (Exception e) {
             logger.error("Error during reverse geocoding for lat={}, lon={}", lat, lon, e);
             throw new RuntimeException("Internal error during reverse geocoding", e);
         }
     }
 
-    private List<POIData> loadPOIsFromShard(long shardId, Long epochSeconds, HistoryMode historyMode) throws RocksDBException {
+    private List<POIData> loadPOIsFromShard(long shardId, Long epochSeconds, HistoryMode historyMode) {
         byte[] key = s2Helper.longToByteArray(shardId);
         List<byte[]> payloads = dataStoreManager.withReadLock(snapshot -> {
             List<byte[]> found = new ArrayList<>(1);

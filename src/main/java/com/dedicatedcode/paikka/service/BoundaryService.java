@@ -16,18 +16,14 @@
 
 package com.dedicatedcode.paikka.service;
 
-import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.dto.GeoJsonGeometry;
 import com.dedicatedcode.paikka.exception.POINotFoundException;
 import com.dedicatedcode.paikka.flatbuffers.Boundary;
 import com.dedicatedcode.paikka.flatbuffers.BoundaryVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
@@ -45,33 +41,9 @@ public class BoundaryService {
     private static final Logger logger = LoggerFactory.getLogger(BoundaryService.class);
 
     private final DataStoreManager dataStoreManager;
-    private final boolean ownsDataStoreManager;
 
-    @Autowired
     public BoundaryService(DataStoreManager dataStoreManager) {
         this.dataStoreManager = dataStoreManager;
-        this.ownsDataStoreManager = false;
-    }
-
-    public BoundaryService(PaikkaConfiguration config) {
-        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
-        this.ownsDataStoreManager = true;
-    }
-    
-    /**
-     * Reload the RocksDB database from the data directory.
-     * This is useful when a new data folder has been uploaded or updated.
-     */
-    public synchronized void reloadDatabase() {
-        logger.info("Reloading boundaries database...");
-        dataStoreManager.reload();
-    }
-
-    @PreDestroy
-    public synchronized void closeDatabase() {
-        if (ownsDataStoreManager) {
-            dataStoreManager.close();
-        }
     }
 
     private byte[] lookupBoundaryBytes(long osmId) {
@@ -135,8 +107,6 @@ public class BoundaryService {
                 throw new POINotFoundException("No geometry data found for OSM ID: " + osmId);
             }
             return GeometryHelper.convertJtsToGeoJson(selected.geometry());
-        } catch (POINotFoundException e) {
-            throw e;
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {

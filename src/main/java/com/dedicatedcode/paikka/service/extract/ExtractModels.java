@@ -26,20 +26,55 @@ public final class ExtractModels {
     private ExtractModels() {
     }
 
-    public record CountryInfo(
-            String code,
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record RegionInfo(
+            long osmId,
             String name,
-            List<Long> osmIds,
-            List<Double> bounds
+            int adminLevel,
+            String countryCode,
+            Long parentOsmId,
+            boolean atomic,
+            List<Long> childOsmIds,
+            List<Double> bounds,
+            double areaKm2
+    ) {
+        public RegionSummary toSummary() {
+            return new RegionSummary(
+                    osmId,
+                    name,
+                    adminLevel,
+                    countryCode,
+                    parentOsmId,
+                    atomic,
+                    childOsmIds == null || childOsmIds.isEmpty() ? null : childOsmIds,
+                    bounds,
+                    areaKm2
+            );
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record StoredExtractCatalog(
+            int schemaVersion,
+            String generatedAt,
+            List<RegionInfo> regions
     ) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record CountrySummary(
-            String code,
+    public record RegionSummary(
+            long osmId,
             String name,
-            List<Double> bounds
+            int adminLevel,
+            String countryCode,
+            Long parentOsmId,
+            boolean atomic,
+            List<Long> childOsmIds,
+            List<Double> bounds,
+            double areaKm2
     ) {
     }
 
@@ -49,7 +84,46 @@ public final class ExtractModels {
             String dataVersion,
             boolean historyEnabled,
             int chunkSizeBytes,
-            List<CountrySummary> countries
+            List<RegionSummary> regions
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record CachedExtractSummary(
+            long osmId,
+            String name,
+            int adminLevel,
+            String countryCode,
+            Long parentOsmId,
+            long totalBytes,
+            int partCount,
+            boolean historyEnabled,
+            String createdAt,
+            List<Double> bounds,
+            String manifestUrl
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record CachedExtractList(
+            String dataVersion,
+            List<CachedExtractSummary> extracts
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record ChildRegionRef(
+            long osmId,
+            String name,
+            int adminLevel,
+            String countryCode,
+            List<Double> bounds,
+            double areaKm2,
+            String manifestUrl,
+            String triggerUrl
     ) {
     }
 
@@ -68,15 +142,19 @@ public final class ExtractModels {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ExtractManifest(
             String dataVersion,
-            String regionCode,
+            long osmId,
             String regionName,
-            long totalBytes,
+            int adminLevel,
+            String countryCode,
+            boolean aggregate,
+            Long totalBytes,
             String sha256,
-            int chunkSizeBytes,
+            Integer chunkSizeBytes,
             boolean historyEnabled,
             String createdAt,
             List<Double> bounds,
-            List<ExtractPart> parts
+            List<ExtractPart> parts,
+            List<ChildRegionRef> children
     ) {
     }
 
@@ -85,7 +163,7 @@ public final class ExtractModels {
     public record ExtractStatusResponse(
             String status,
             String dataVersion,
-            String regionCode,
+            long osmId,
             Integer queuePosition,
             String manifestUrl,
             String triggerUrl,

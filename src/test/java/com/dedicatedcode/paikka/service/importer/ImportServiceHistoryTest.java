@@ -19,6 +19,7 @@ package com.dedicatedcode.paikka.service.importer;
 
 import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.dto.POIResponse;
+import com.dedicatedcode.paikka.exception.POINotFoundException;
 import com.dedicatedcode.paikka.flatbuffers.Boundary;
 import com.dedicatedcode.paikka.flatbuffers.Building;
 import com.dedicatedcode.paikka.flatbuffers.BuildingList;
@@ -26,15 +27,18 @@ import com.dedicatedcode.paikka.flatbuffers.POI;
 import com.dedicatedcode.paikka.flatbuffers.POIList;
 import com.dedicatedcode.paikka.service.BoundaryService;
 import com.dedicatedcode.paikka.service.BuildingService;
+import com.dedicatedcode.paikka.service.DataStoreManager;
 import com.dedicatedcode.paikka.service.ReverseGeocodingService;
 import com.dedicatedcode.paikka.service.S2Helper;
 import com.dedicatedcode.paikka.service.history.HistoryMode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 
+import java.io.File;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -164,81 +168,80 @@ class ImportServiceHistoryTest {
 
     @Test
     void reverseDateQueryUsesHistoricalState() {
-        BuildingService buildingService = new BuildingService(config, s2Helper);
-        ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
+        try (DataStoreManager dataStoreManager = new DataStoreManager(config, new ObjectMapper())) {
+            BuildingService buildingService = new BuildingService(config, s2Helper, dataStoreManager);
+            ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService, dataStoreManager);
 
-        List<POIResponse> old = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2011-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
-        assertFalse(old.isEmpty());
-        assertEquals("Old Restaurant", old.getFirst().getDisplayName());
-        assertEquals("2010-01-01T00:00:00Z", old.getFirst().getValidFrom());
+            List<POIResponse> old = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
+                    epoch("2011-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
+            assertFalse(old.isEmpty());
+            assertEquals("Old Restaurant", old.getFirst().getDisplayName());
+            assertEquals("2010-01-01T00:00:00Z", old.getFirst().getValidFrom());
 
-        List<POIResponse> newer = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2013-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
-        assertFalse(newer.isEmpty());
-        assertEquals("New Restaurant", newer.getFirst().getDisplayName());
+            List<POIResponse> newer = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
+                    epoch("2013-01-01T00:00:00Z"), HistoryMode.SUMMARY, 1);
+            assertFalse(newer.isEmpty());
+            assertEquals("New Restaurant", newer.getFirst().getDisplayName());
 
-        List<POIResponse> afterDeletion = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
-                epoch("2016-01-01T00:00:00Z"), HistoryMode.NONE, 1);
-        assertTrue(afterDeletion.stream().noneMatch(r -> "New Restaurant".equals(r.getDisplayName())));
-
-        buildingService.closeDatabase();
-        service.closeDatabase();
+            List<POIResponse> afterDeletion = service.findNearbyPOIs(43.7310, 7.4210, "en", 10,
+                    epoch("2016-01-01T00:00:00Z"), HistoryMode.NONE, 1);
+            assertTrue(afterDeletion.stream().noneMatch(r -> "New Restaurant".equals(r.getDisplayName())));
+        }
     }
 
     @Test
     void mergedHistoryModeFoldsShortLivedState() {
-        BuildingService buildingService = new BuildingService(config, s2Helper);
-        ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService);
+        try (DataStoreManager dataStoreManager = new DataStoreManager(config, new ObjectMapper())) {
+            BuildingService buildingService = new BuildingService(config, s2Helper, dataStoreManager);
+            ReverseGeocodingService service = new ReverseGeocodingService(config, s2Helper, buildingService, dataStoreManager);
 
-        List<POIResponse> full = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
-                null, HistoryMode.FULL, 1);
-        POIResponse fullPoi = full.stream()
-                .filter(p -> "Papa No".equals(p.getDisplayName()))
-                .findFirst().orElseThrow();
-        assertEquals(2, fullPoi.getHistory().size());
+            List<POIResponse> full = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
+                    null, HistoryMode.FULL, 1);
+            POIResponse fullPoi = full.stream()
+                    .filter(p -> "Papa No".equals(p.getDisplayName()))
+                    .findFirst().orElseThrow();
+            assertEquals(2, fullPoi.getHistory().size());
 
-        List<POIResponse> merged = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
-                null, HistoryMode.MERGED, 1);
-        POIResponse mergedPoi = merged.stream()
-                .filter(p -> "Papa No".equals(p.getDisplayName()))
-                .findFirst().orElseThrow();
-        assertEquals(1, mergedPoi.getHistory().size());
-        assertEquals("2010-01-01T00:00:00Z", mergedPoi.getHistory().getFirst().getValidFrom());
-        assertEquals("Papa No", mergedPoi.getHistory().getFirst().getNames().get("default"));
-
-        buildingService.closeDatabase();
-        service.closeDatabase();
+            List<POIResponse> merged = service.findNearbyPOIs(43.7320, 7.4220, "en", 10,
+                    null, HistoryMode.MERGED, 1);
+            POIResponse mergedPoi = merged.stream()
+                    .filter(p -> "Papa No".equals(p.getDisplayName()))
+                    .findFirst().orElseThrow();
+            assertEquals(1, mergedPoi.getHistory().size());
+            assertEquals("2010-01-01T00:00:00Z", mergedPoi.getHistory().getFirst().getValidFrom());
+            assertEquals("Papa No", mergedPoi.getHistory().getFirst().getNames().get("default"));
+        }
     }
 
     @Test
     void buildingContainmentUsesVersionActiveAtDate() {
-        BuildingService buildingService = new BuildingService(config, s2Helper);
-        BuildingService.BuildingInfo old = buildingService.getBuildingInfo(43.7305, 7.4205,
-                epoch("2012-01-01T00:00:00Z"));
-        assertNotNull(old);
-        assertEquals("yes", old.getName());
+        try (DataStoreManager dataStoreManager = new DataStoreManager(config, new ObjectMapper())) {
+            BuildingService buildingService = new BuildingService(config, s2Helper, dataStoreManager);
+            BuildingService.BuildingInfo old = buildingService.getBuildingInfo(43.7305, 7.4205,
+                    epoch("2012-01-01T00:00:00Z"));
+            assertNotNull(old);
+            assertEquals("yes", old.getName());
 
-        BuildingService.BuildingInfo newer = buildingService.getBuildingInfo(43.7305, 7.4205,
-                epoch("2016-01-01T00:00:00Z"));
-        assertNotNull(newer);
-        assertEquals("commercial", newer.getName());
+            BuildingService.BuildingInfo newer = buildingService.getBuildingInfo(43.7305, 7.4205,
+                    epoch("2016-01-01T00:00:00Z"));
+            assertNotNull(newer);
+            assertEquals("commercial", newer.getName());
 
-        BuildingService.BuildingInfo rebuilt = buildingService.getBuildingInfo(43.7305, 7.4205,
-                epoch("2021-01-01T00:00:00Z"));
-        assertNotNull(rebuilt);
-        assertEquals("yes", rebuilt.getName());
-        buildingService.closeDatabase();
+            BuildingService.BuildingInfo rebuilt = buildingService.getBuildingInfo(43.7305, 7.4205,
+                    epoch("2021-01-01T00:00:00Z"));
+            assertNotNull(rebuilt);
+            assertEquals("yes", rebuilt.getName());
+        }
     }
 
     @Test
     void boundaryGeometryUsesVersionActiveAtDate() {
-        BoundaryService boundaryService = new BoundaryService(config);
-        assertNotNull(boundaryService.getBoundaryGeometry(100L, epoch("2012-01-01T00:00:00Z")));
-        assertNotNull(boundaryService.getBoundaryGeometry(100L, epoch("2018-01-01T00:00:00Z")));
-        assertThrows(com.dedicatedcode.paikka.exception.POINotFoundException.class,
-                () -> boundaryService.getBoundaryGeometry(100L, epoch("2021-01-01T00:00:00Z")));
-        boundaryService.closeDatabase();
+        try (DataStoreManager dataStoreManager = new DataStoreManager(config, new ObjectMapper())) {
+            BoundaryService boundaryService = new BoundaryService(dataStoreManager);
+            assertNotNull(boundaryService.getBoundaryGeometry(100L, epoch("2012-01-01T00:00:00Z")));
+            assertNotNull(boundaryService.getBoundaryGeometry(100L, epoch("2018-01-01T00:00:00Z")));
+            assertThrows(POINotFoundException.class, () -> boundaryService.getBoundaryGeometry(100L, epoch("2021-01-01T00:00:00Z")));
+        }
     }
 
     @Test
@@ -301,11 +304,11 @@ class ImportServiceHistoryTest {
         return Instant.parse(iso).getEpochSecond();
     }
 
-    private void deleteDirectory(java.io.File dir) {
+    private void deleteDirectory(File dir) {
         if (dir.isDirectory()) {
-            java.io.File[] children = dir.listFiles();
+            File[] children = dir.listFiles();
             if (children != null) {
-                for (java.io.File child : children) deleteDirectory(child);
+                for (File child : children) deleteDirectory(child);
             }
         }
         dir.delete();

@@ -19,8 +19,8 @@ package com.dedicatedcode.paikka.service.extract;
 import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.service.DataStoreManager;
 import com.dedicatedcode.paikka.service.MetadataService;
-import com.dedicatedcode.paikka.service.extract.ExtractModels.CountryInfo;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractManifest;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionInfo;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.annotation.PreDestroy;
@@ -33,7 +33,6 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
@@ -96,8 +95,8 @@ public class ExtractJobManager {
         }
     }
 
-    public Optional<JobSnapshot> getJobStatus(String dataVersion, String rawCode) {
-        JobKey key = new JobKey(dataVersion, normalizeCode(rawCode));
+    public Optional<JobSnapshot> getJobStatus(String dataVersion, long osmId) {
+        JobKey key = new JobKey(dataVersion, osmId);
         synchronized (queueLock) {
             pruneExpiredFailures();
             JobState active = activeJobs.get(key);
@@ -112,14 +111,14 @@ public class ExtractJobManager {
         }
     }
 
-    public TriggerResult triggerBuild(String dataVersion, CountryInfo country, String clientIp) {
-        String code = normalizeCode(country.code());
-        Optional<ExtractManifest> cached = cacheManager.getManifest(dataVersion, code);
+    public TriggerResult triggerBuild(String dataVersion, RegionInfo region, String clientIp) {
+        long osmId = region.osmId();
+        Optional<ExtractManifest> cached = cacheManager.getManifest(dataVersion, osmId);
         if (cached.isPresent()) {
             return TriggerResult.alreadyReady(cached.get());
         }
 
-        JobKey key = new JobKey(dataVersion, code);
+        JobKey key = new JobKey(dataVersion, osmId);
         synchronized (queueLock) {
             pruneExpiredFailures();
             JobState existing = activeJobs.get(key);
@@ -128,7 +127,7 @@ public class ExtractJobManager {
             }
 
             // Re-check cache under lock to avoid race right as a build completes
-            Optional<ExtractManifest> rechecked = cacheManager.getManifest(dataVersion, code);
+            Optional<ExtractManifest> rechecked = cacheManager.getManifest(dataVersion, osmId);
             if (rechecked.isPresent()) {
                 return TriggerResult.alreadyReady(rechecked.get());
             }
@@ -147,12 +146,12 @@ public class ExtractJobManager {
             activeJobs.put(key, jobState);
             int position = queuePosition(key);
 
-            worker.submit(() -> runBuild(key, country, jobState));
+            worker.submit(() -> runBuild(key, region, jobState));
             return TriggerResult.inProgress(Status.QUEUED, position);
         }
     }
 
-    private void runBuild(JobKey key, CountryInfo country, JobState jobState) {
+    private void runBuild(JobKey key, RegionInfo region, JobState jobState) {
         synchronized (queueLock) {
             if (activeJobs.get(key) != jobState) {
                 return;
@@ -161,18 +160,18 @@ public class ExtractJobManager {
         }
 
         try {
-            builderService.buildExtract(key.dataVersion(), country);
+            builderService.buildExtract(key.dataVersion(), region);
             synchronized (queueLock) {
                 activeJobs.remove(key, jobState);
                 recentFailures.remove(key);
             }
         } catch (ExtractBuilderService.ExtractCancelledException e) {
-            logger.info("Extract job {}/{} cancelled: {}", key.dataVersion(), key.code(), e.getMessage());
+            logger.info("Extract job {}/{} cancelled: {}", key.dataVersion(), key.osmId(), e.getMessage());
             synchronized (queueLock) {
                 activeJobs.remove(key, jobState);
             }
         } catch (Exception e) {
-            logger.error("Extract job {}/{} failed: {}", key.dataVersion(), key.code(), e.getMessage(), e);
+            logger.error("Extract job {}/{} failed: {}", key.dataVersion(), key.osmId(), e.getMessage(), e);
             synchronized (queueLock) {
                 activeJobs.remove(key, jobState);
                 recentFailures.put(key, new FailedJob(e.getMessage() != null ? e.getMessage() : "Extract build failed",
@@ -209,21 +208,12 @@ public class ExtractJobManager {
 
     private void pruneExpiredFailures() {
         long now = System.currentTimeMillis();
-        Iterator<Map.Entry<JobKey, FailedJob>> it = recentFailures.entrySet().iterator();
-        while (it.hasNext()) {
-            if (it.next().getValue().expiresAtMillis <= now) {
-                it.remove();
-            }
-        }
+        recentFailures.entrySet().removeIf(jobKeyFailedJobEntry -> jobKeyFailedJobEntry.getValue().expiresAtMillis <= now);
     }
 
     @PreDestroy
     public void shutdown() {
         worker.shutdownNow();
-    }
-
-    private static String normalizeCode(String rawCode) {
-        return rawCode.trim().toUpperCase(Locale.ROOT);
     }
 
     public enum Status {
@@ -263,7 +253,7 @@ public class ExtractJobManager {
         }
     }
 
-    private record JobKey(String dataVersion, String code) {
+    private record JobKey(String dataVersion, long osmId) {
     }
 
     private static final class JobState {

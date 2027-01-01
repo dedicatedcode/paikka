@@ -29,8 +29,8 @@ import org.springframework.stereotype.Service;
 import java.nio.file.Paths;
 
 /**
- * Optional consumer-side startup sync that pulls configured country extracts from an
- * upstream Paikka instance and reloads {@link DataStoreManager} as each region becomes ready.
+ * Optional consumer-side startup sync that pulls configured regional extracts (by OSM relation ID)
+ * from an upstream Paikka instance and reloads {@link DataStoreManager} as each atomic region becomes ready.
  */
 @Service
 @ConditionalOnProperty(name = "paikka.import-mode", havingValue = "false", matchIfMissing = true)

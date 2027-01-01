@@ -57,10 +57,11 @@ import java.util.stream.Stream;
  */
 @Service
 @ConditionalOnProperty(name = "paikka.import-mode", havingValue = "false", matchIfMissing = true)
-public class DataStoreManager {
+public class DataStoreManager implements AutoCloseable {
 
     public static final String EXTRACTS_SUBDIR = "extracts";
     public static final String METADATA_FILE_NAME = "paikka_metadata.json";
+    public static final String EXTRACT_CATALOG_FILE_NAME = "extract_catalog.json";
     public static final String POI_SHARDS_DIR = "poi_shards";
     public static final String BUILDINGS_SHARDS_DIR = "buildings_shards";
     public static final String BOUNDARIES_DIR = "boundaries";
@@ -254,10 +255,10 @@ public class DataStoreManager {
             return null;
         }
 
-        logger.info("Opened dataset '{}' (version={}, region={}, poi={}, buildings={}, boundaries={}, coveringCells={})",
+        logger.info("Opened dataset '{}' (version={}, regionOsmId={}, poi={}, buildings={}, boundaries={}, coveringCells={})",
                 id,
                 metadata != null && metadata.dataVersion() != null ? metadata.dataVersion() : "unknown",
-                metadata != null && metadata.regionCode() != null ? metadata.regionCode() : "all",
+                metadata != null && metadata.regionOsmId() != null ? metadata.regionOsmId() : "all",
                 poi != null,
                 buildings != null,
                 boundaries != null,

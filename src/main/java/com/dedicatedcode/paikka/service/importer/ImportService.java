@@ -22,6 +22,7 @@ import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.PaikkaMetadata;
 import com.dedicatedcode.paikka.service.S2Geometry;
 import com.dedicatedcode.paikka.service.S2Helper;
+import com.dedicatedcode.paikka.service.extract.RegionCatalogBuilder;
 import com.dedicatedcode.paikka.service.geometry.EncodedGeometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
 import com.dedicatedcode.paikka.service.history.EntityKey;
@@ -39,7 +40,9 @@ import de.topobyte.osm4j.pbf.seq.PrimParser;
 import org.locationtech.jts.algorithm.construct.MaximumInscribedCircle;
 import org.locationtech.jts.algorithm.locate.IndexedPointInAreaLocator;
 import org.locationtech.jts.geom.*;
+import org.locationtech.jts.geom.util.GeometryFixer;
 import org.locationtech.jts.io.WKBWriter;
+import org.locationtech.jts.operation.overlayng.OverlayNG;
 import org.locationtech.jts.operation.union.UnaryUnionOp;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 import org.rocksdb.*;
@@ -61,6 +64,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -344,6 +348,12 @@ public class ImportService {
                 shardsDb.flush(new FlushOptions().setWaitForFlush(true));
                 boundariesDb.flush(new FlushOptions().setWaitForFlush(true));
                 buildingsDb.flush(new FlushOptions().setWaitForFlush(true));
+                RegionCatalogBuilder.writeCatalog(
+                        boundariesDb,
+                        dataDirectory,
+                        config.getExtractsConfiguration(),
+                        new ObjectMapper()
+                );
                 stats.printFinalStatistics();
                 stats.printOutcomeAndErrors();
                 writeMetadataFile(pbfPaths, dataDirectory);
@@ -1473,7 +1483,7 @@ public class ImportService {
             }
         }
 
-        Map<Long, PoiVersionRec> events = new java.util.TreeMap<>();
+        Map<Long, PoiVersionRec> events = new TreeMap<>();
         for (int i = 0; i < versions.size(); i++) {
             PoiVersionRec version = versions.get(i);
             long nextTimestamp = i + 1 < versions.size() ? versions.get(i + 1).timestamp : Long.MAX_VALUE;
@@ -1866,7 +1876,7 @@ public class ImportService {
 
         // Up to 3 passes handle nested relation enclaves (state > district > city).
         for (int pass = 0; pass < 3; pass++) {
-            java.util.concurrent.atomic.AtomicBoolean anyChanged = new java.util.concurrent.atomic.AtomicBoolean(false);
+            AtomicBoolean anyChanged = new AtomicBoolean(false);
             AtomicInteger nextIdx = new AtomicInteger(0);
             CountDownLatch latch = new CountDownLatch(workers);
             try (ExecutorService executor = createExecutorService(workers)) {
@@ -1934,7 +1944,7 @@ public class ImportService {
             org.locationtech.jts.geom.Geometry geometry = version.geometry();
             if (geometry != null && !geometry.isValid()) {
                 try {
-                    geometry = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry);
+                    geometry = GeometryFixer.fix(geometry);
                 } catch (Exception ignored) {
                     // keep the original; difference below is still attempted
                 }
@@ -1947,7 +1957,7 @@ public class ImportService {
                     if (hole != null && !hole.isEmpty() && hostEnv.intersects(hole.getEnvelopeInternal())) {
                         if (!hole.isValid()) {
                             try {
-                                hole = org.locationtech.jts.geom.util.GeometryFixer.fix(hole);
+                                hole = GeometryFixer.fix(hole);
                             } catch (Exception ignored) {
                                 // use the original enclave geometry
                             }
@@ -1966,24 +1976,24 @@ public class ImportService {
                     org.locationtech.jts.geom.Geometry reduced;
                     try {
                         reduced = geometry.difference(union);
-                    } catch (org.locationtech.jts.geom.TopologyException first) {
+                    } catch (TopologyException first) {
                         // Floating-point non-noded intersections are a known overlay robustness
                         // case. Retry on a fixed 1e-7 degree grid (OSM coordinate precision).
                         try {
-                            reduced = org.locationtech.jts.operation.overlayng.OverlayNG.overlay(
+                            reduced = OverlayNG.overlay(
                                     geometry, union,
-                                    org.locationtech.jts.operation.overlayng.OverlayNG.DIFFERENCE,
-                                    new org.locationtech.jts.geom.PrecisionModel(10_000_000));
+                                    OverlayNG.DIFFERENCE,
+                                    new PrecisionModel(10_000_000));
                         } catch (Exception second) {
-                            reduced = org.locationtech.jts.geom.util.GeometryFixer.fix(geometry)
-                                    .difference(org.locationtech.jts.geom.util.GeometryFixer.fix(union));
+                            reduced = GeometryFixer.fix(geometry)
+                                    .difference(GeometryFixer.fix(union));
                         }
                     }
                     org.locationtech.jts.geom.Geometry polygonal = polygonalPart(reduced);
                     if (polygonal != null && !polygonal.isEmpty()) {
                         if (!polygonal.isValid()) {
                             try {
-                                polygonal = org.locationtech.jts.geom.util.GeometryFixer.fix(polygonal);
+                                polygonal = GeometryFixer.fix(polygonal);
                             } catch (Exception ignored) {
                                 polygonal = polygonal.buffer(0);
                             }
@@ -2816,15 +2826,15 @@ public class ImportService {
     static S2LatLngRect envelopeToS2Rect(Envelope envelope) {
         double minLat = Math.max(-90.0, Math.min(90.0, envelope.getMinY()));
         double maxLat = Math.max(-90.0, Math.min(90.0, envelope.getMaxY()));
-        com.google.common.geometry.R1Interval latInterval =
-                new com.google.common.geometry.R1Interval(Math.toRadians(minLat), Math.toRadians(maxLat));
-        com.google.common.geometry.S1Interval lngInterval;
+        R1Interval latInterval =
+                new R1Interval(Math.toRadians(minLat), Math.toRadians(maxLat));
+        S1Interval lngInterval;
         if (envelope.getWidth() >= 360.0) {
-            lngInterval = com.google.common.geometry.S1Interval.full();
+            lngInterval = S1Interval.full();
         } else {
             double lo = normalizeLongitudeDegrees(envelope.getMinX());
             double hi = normalizeLongitudeDegrees(envelope.getMaxX());
-            lngInterval = new com.google.common.geometry.S1Interval(Math.toRadians(lo), Math.toRadians(hi));
+            lngInterval = new S1Interval(Math.toRadians(lo), Math.toRadians(hi));
         }
         return new S2LatLngRect(latInterval, lngInterval);
     }
@@ -3157,7 +3167,7 @@ public class ImportService {
                 Runtime.getRuntime().maxMemory() / (1024L * 1024L * 24L), 64L, 512L) * 1024L * 1024L;
         com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> boundaryCache =
                 HierarchyCache.newByteWeightedBoundaryCache(boundaryCacheBytes);
-        com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<com.google.common.geometry.S2Polygon>> decodedCache =
+        com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<S2Polygon>> decodedCache =
                 HierarchyCache.newDecodedCache(2_000_000L);
 
         try {
@@ -3537,7 +3547,7 @@ public class ImportService {
             try (ExecutorService executor = createExecutorService(numReaders); ReadOptions ro = new ReadOptions().setReadaheadSize(8 * 1024 * 1024)) {
                 com.github.benmanes.caffeine.cache.Cache<Long, HierarchyCache.CachedBoundary> globalBoundaryCache =
                         HierarchyCache.newBoundaryCache(10_000);
-                com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<com.google.common.geometry.S2Polygon>> globalDecodedCache =
+                com.github.benmanes.caffeine.cache.Cache<HierarchyCache.BoundaryVersionKey, List<S2Polygon>> globalDecodedCache =
                         HierarchyCache.newDecodedCache(2_000_000L);
                 ThreadLocal<HierarchyCache> hierarchyCacheThreadLocal = ThreadLocal.withInitial(() ->
                         new HierarchyCache(boundariesDb, gridIndexDb, s2Helper,
@@ -3910,7 +3920,7 @@ public class ImportService {
                                 simplified = geometry;
                             }
                             try {
-                                simplified = org.locationtech.jts.geom.util.GeometryFixer.fix(simplified);
+                                simplified = GeometryFixer.fix(simplified);
                             } catch (Exception e) {
                                 try {
                                     simplified = simplified.buffer(0);
@@ -4307,7 +4317,7 @@ public class ImportService {
 
     private int createAddressOffset(FlatBufferBuilder builder, AddressData addr) {
         if (addr == null) return 0;
-        return com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+        return Address.createAddress(builder,
                 addr.street() != null ? builder.createString(addr.street()) : 0,
                 addr.houseNumber() != null ? builder.createString(addr.houseNumber()) : 0,
                 addr.postcode() != null ? builder.createString(addr.postcode()) : 0,
@@ -4317,7 +4327,7 @@ public class ImportService {
 
     private int createHistoryAddressOffset(FlatBufferBuilder builder, HistoryEntry.HistoryAddress addr) {
         if (addr == null) return 0;
-        return com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+        return Address.createAddress(builder,
                 addr.street() != null ? builder.createString(addr.street()) : 0,
                 addr.houseNumber() != null ? builder.createString(addr.houseNumber()) : 0,
                 addr.postcode() != null ? builder.createString(addr.postcode()) : 0,
@@ -4330,7 +4340,7 @@ public class ImportService {
         int[] offsets = new int[hierarchy.size()];
         for (int i = 0; i < hierarchy.size(); i++) {
             HierarchyCache.SimpleHierarchyItem item = hierarchy.get(i);
-            offsets[i] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+            offsets[i] = HierarchyItem.createHierarchyItem(builder,
                     item.level(),
                     builder.createString(item.type() != null ? item.type() : ""),
                     builder.createString(item.name() != null ? item.name() : ""),
@@ -4345,7 +4355,7 @@ public class ImportService {
         int[] offsets = new int[hierarchy.size()];
         for (int i = 0; i < hierarchy.size(); i++) {
             HistoryEntry.HistoryHierarchy item = hierarchy.get(i);
-            offsets[i] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+            offsets[i] = HierarchyItem.createHierarchyItem(builder,
                     item.level(),
                     builder.createString(item.type() != null ? item.type() : ""),
                     builder.createString(item.name() != null ? item.name() : ""),
@@ -4917,7 +4927,7 @@ public class ImportService {
 
         int addressOff = 0;
         if (poi.address(reusableAddr) != null) {
-            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+            addressOff = Address.createAddress(builder,
                                                                                     copyString(builder, reusableAddr.streetAsByteBuffer()),
                                                                                     copyString(builder, reusableAddr.houseNumberAsByteBuffer()),
                                                                                     copyString(builder, reusableAddr.postcodeAsByteBuffer()),
@@ -4929,7 +4939,7 @@ public class ImportService {
         int[] hierOffs = new int[hierLen];
         for (int j = 0; j < hierLen; j++) {
             poi.hierarchy(reusableHier, j);
-            hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+            hierOffs[j] = HierarchyItem.createHierarchyItem(builder,
                     reusableHier.level(),
                                                                                                  copyString(builder, reusableHier.typeAsByteBuffer()),
                                                                                                  copyString(builder, reusableHier.nameAsByteBuffer()),
@@ -4985,7 +4995,7 @@ public class ImportService {
 
         int addressOff = 0;
         if (version.address(reusableAddr) != null) {
-            addressOff = com.dedicatedcode.paikka.flatbuffers.Address.createAddress(builder,
+            addressOff = Address.createAddress(builder,
                                                                                     copyString(builder, reusableAddr.streetAsByteBuffer()),
                                                                                     copyString(builder, reusableAddr.houseNumberAsByteBuffer()),
                                                                                     copyString(builder, reusableAddr.postcodeAsByteBuffer()),
@@ -4997,7 +5007,7 @@ public class ImportService {
         int[] hierOffs = new int[hierLen];
         for (int j = 0; j < hierLen; j++) {
             version.hierarchy(reusableHier, j);
-            hierOffs[j] = com.dedicatedcode.paikka.flatbuffers.HierarchyItem.createHierarchyItem(builder,
+            hierOffs[j] = HierarchyItem.createHierarchyItem(builder,
                     reusableHier.level(),
                                                                                                  copyString(builder, reusableHier.typeAsByteBuffer()),
                                                                                                  copyString(builder, reusableHier.nameAsByteBuffer()),
@@ -5101,7 +5111,7 @@ public class ImportService {
                         assignedHoles.toArray(new LinearRing[0]));
                 if (!polygon.isValid()) {
                     try {
-                        org.locationtech.jts.geom.Geometry repaired = org.locationtech.jts.geom.util.GeometryFixer.fix(polygon);
+                        org.locationtech.jts.geom.Geometry repaired = GeometryFixer.fix(polygon);
                         org.locationtech.jts.geom.Geometry polygonal = polygonalPart(repaired);
                         if (polygonal != null && !polygonal.isEmpty()) {
                             for (int i = 0; i < polygonal.getNumGeometries(); i++) {
@@ -5128,7 +5138,7 @@ public class ImportService {
         org.locationtech.jts.geom.Geometry combined = GEOMETRY_FACTORY.createMultiPolygon(result.toArray(new Polygon[0]));
         if (!combined.isValid()) {
             try {
-                combined = org.locationtech.jts.geom.util.GeometryFixer.fix(combined);
+                combined = GeometryFixer.fix(combined);
             } catch (Exception e) {
                 try {
                     combined = combined.buffer(0);
@@ -5159,7 +5169,7 @@ public class ImportService {
                 }
                 org.locationtech.jts.geom.Geometry repaired;
                 try {
-                    repaired = org.locationtech.jts.geom.util.GeometryFixer.fix(polygon);
+                    repaired = GeometryFixer.fix(polygon);
                 } catch (Exception fixFailure) {
                     repaired = polygon.buffer(0);
                 }
@@ -5866,7 +5876,7 @@ public class ImportService {
             if (size + extra <= data.length) return;
             int capacity = data.length;
             while (capacity < size + extra) capacity <<= 1;
-            data = java.util.Arrays.copyOf(data, capacity);
+            data = Arrays.copyOf(data, capacity);
         }
 
         void put(byte value) {
@@ -5902,7 +5912,7 @@ public class ImportService {
         }
 
         byte[] array() {
-            return java.util.Arrays.copyOf(data, size);
+            return Arrays.copyOf(data, size);
         }
     }
 

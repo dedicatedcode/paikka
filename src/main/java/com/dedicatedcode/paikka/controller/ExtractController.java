@@ -18,15 +18,18 @@ package com.dedicatedcode.paikka.controller;
 
 import com.dedicatedcode.paikka.config.PaikkaConfiguration;
 import com.dedicatedcode.paikka.service.MetadataService;
-import com.dedicatedcode.paikka.service.extract.CountryCatalogService;
+import com.dedicatedcode.paikka.service.extract.ExtractBuilderService;
 import com.dedicatedcode.paikka.service.extract.ExtractCacheManager;
 import com.dedicatedcode.paikka.service.extract.ExtractJobManager;
-import com.dedicatedcode.paikka.service.extract.ExtractModels.CountryInfo;
-import com.dedicatedcode.paikka.service.extract.ExtractModels.CountrySummary;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.CachedExtractList;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.CachedExtractSummary;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractCatalog;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractManifest;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractPart;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractStatusResponse;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionInfo;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionSummary;
+import com.dedicatedcode.paikka.service.extract.RegionCatalogService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,16 +48,21 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * Public REST API for discovering, triggering, and downloading chunked country extracts.
- * Designed to sit cleanly behind Cloudflare Free Tier caching (immutable 64 MB chunks).
+ * Public REST API for discovering, listing cached, triggering, and downloading chunked
+ * OSM-ID-keyed regional extracts. Designed to sit cleanly behind Cloudflare Free Tier
+ * caching (immutable 64 MB chunks and immutable aggregate manifests).
  */
 @RestController
 @RequestMapping("/api/v1/extracts")
@@ -69,28 +77,35 @@ public class ExtractController {
 
     private final PaikkaConfiguration config;
     private final MetadataService metadataService;
-    private final CountryCatalogService catalogService;
+    private final RegionCatalogService catalogService;
     private final ExtractCacheManager cacheManager;
     private final ExtractJobManager jobManager;
+    private final ExtractBuilderService builderService;
 
     public ExtractController(PaikkaConfiguration config,
                              MetadataService metadataService,
-                             CountryCatalogService catalogService,
+                             RegionCatalogService catalogService,
                              ExtractCacheManager cacheManager,
-                             ExtractJobManager jobManager) {
+                             ExtractJobManager jobManager,
+                             ExtractBuilderService builderService) {
         this.config = config;
         this.metadataService = metadataService;
         this.catalogService = catalogService;
         this.cacheManager = cacheManager;
         this.jobManager = jobManager;
+        this.builderService = builderService;
     }
 
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<ExtractCatalog> listCountries() {
+    public ResponseEntity<?> listRegions() {
+        ResponseEntity<?> unavailable = checkCatalogAndVersionLoaded();
+        if (unavailable != null) {
+            return unavailable;
+        }
         String dataVersion = metadataService.getDataVersion();
         int chunkSizeBytes = config.getExtractsConfiguration().getChunkSizeMb() * 1024 * 1024;
-        List<CountrySummary> summaries = catalogService.listCountries().stream()
-                .map(c -> new CountrySummary(c.code(), c.name(), c.bounds()))
+        List<RegionSummary> summaries = catalogService.listRegions().stream()
+                .map(RegionInfo::toSummary)
                 .toList();
         ExtractCatalog catalog = new ExtractCatalog(
                 dataVersion,
@@ -103,23 +118,77 @@ public class ExtractController {
                 .body(catalog);
     }
 
-    @GetMapping(value = "/{dataVersion}/{code}/manifest.json", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = "/cached", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<?> listCachedExtractsCurrentVersion() {
+        ResponseEntity<?> unavailable = checkCatalogAndVersionLoaded();
+        if (unavailable != null) {
+            return unavailable;
+        }
+        return buildCachedListResponse(metadataService.getDataVersion());
+    }
+
+    @GetMapping(value = "/{dataVersion}/cached", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<?> listCachedExtracts(@PathVariable String dataVersion) {
+        ResponseEntity<?> versionError = checkVersionAndCatalog(dataVersion);
+        if (versionError != null) {
+            return versionError;
+        }
+        return buildCachedListResponse(dataVersion);
+    }
+
+    private ResponseEntity<CachedExtractList> buildCachedListResponse(String dataVersion) {
+        List<CachedExtractSummary> summaries = cacheManager.listCachedManifests(dataVersion).stream()
+                .map(m -> {
+                    Optional<RegionInfo> info = catalogService.findRegion(m.osmId());
+                    Long parentOsmId = info.map(RegionInfo::parentOsmId).orElse(null);
+                    long totalBytes = m.totalBytes() != null ? m.totalBytes() : 0L;
+                    int partCount = m.parts() != null ? m.parts().size() : 0;
+                    return new CachedExtractSummary(
+                            m.osmId(),
+                            m.regionName(),
+                            m.adminLevel(),
+                            m.countryCode(),
+                            parentOsmId,
+                            totalBytes,
+                            partCount,
+                            m.historyEnabled(),
+                            m.createdAt(),
+                            m.bounds(),
+                            manifestUrl(dataVersion, m.osmId())
+                    );
+                })
+                .toList();
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                .body(new CachedExtractList(dataVersion, summaries));
+    }
+
+    @GetMapping(value = "/{dataVersion}/{osmId}/manifest.json", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> getManifest(@PathVariable String dataVersion,
-                                         @PathVariable String code) {
-        ResponseEntity<?> versionError = checkVersion(dataVersion);
+                                         @PathVariable long osmId) {
+        ResponseEntity<?> versionError = checkVersionAndCatalog(dataVersion);
         if (versionError != null) {
             return versionError;
         }
 
-        Optional<CountryInfo> countryOpt = catalogService.findCountry(code);
-        if (countryOpt.isEmpty()) {
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        if (regionOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, "public, max-age=300")
-                    .body(Map.of("error", "Unknown country code: " + code));
+                    .body(Map.of("error", "Unknown region OSM ID: " + osmId));
         }
-        String normalizedCode = countryOpt.get().code();
+        RegionInfo region = regionOpt.get();
 
-        Optional<ExtractManifest> cached = cacheManager.getManifest(dataVersion, normalizedCode);
+        if (!region.atomic()) {
+            ExtractManifest aggregateManifest = catalogService.buildAggregateManifest(
+                    dataVersion, region, metadataService.isHistoryAvailable());
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CACHE_CONTROL, IMMUTABLE_CACHE)
+                    .eTag("\"" + aggregateEtag(dataVersion, region) + "\"")
+                    .body(aggregateManifest);
+        }
+
+        Optional<ExtractManifest> cached = cacheManager.getManifest(dataVersion, osmId);
         if (cached.isPresent()) {
             return ResponseEntity.ok()
                     .header(HttpHeaders.CACHE_CONTROL, IMMUTABLE_CACHE)
@@ -127,16 +196,16 @@ public class ExtractController {
                     .body(cached.get());
         }
 
-        Optional<ExtractJobManager.JobSnapshot> job = jobManager.getJobStatus(dataVersion, normalizedCode);
+        Optional<ExtractJobManager.JobSnapshot> job = jobManager.getJobStatus(dataVersion, osmId);
         if (job.isPresent()) {
             ExtractJobManager.JobSnapshot snap = job.get();
             if (snap.status() == ExtractJobManager.Status.FAILED) {
                 return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                         .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                         .body(new ExtractStatusResponse(
-                                "failed", dataVersion, normalizedCode, null,
-                                manifestUrl(dataVersion, normalizedCode),
-                                triggerUrl(dataVersion, normalizedCode),
+                                "failed", dataVersion, osmId, null,
+                                manifestUrl(dataVersion, osmId),
+                                triggerUrl(dataVersion, osmId),
                                 snap.error()));
             }
             return ResponseEntity.status(HttpStatus.ACCEPTED)
@@ -144,39 +213,64 @@ public class ExtractController {
                     .header(HttpHeaders.RETRY_AFTER, "10")
                     .body(new ExtractStatusResponse(
                             snap.status().name().toLowerCase(Locale.ROOT),
-                            dataVersion, normalizedCode, snap.queuePosition(),
-                            manifestUrl(dataVersion, normalizedCode),
+                            dataVersion, osmId, snap.queuePosition(),
+                            manifestUrl(dataVersion, osmId),
                             null, null));
         }
 
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                 .body(new ExtractStatusResponse(
-                        "not_cached", dataVersion, normalizedCode, null,
-                        manifestUrl(dataVersion, normalizedCode),
-                        triggerUrl(dataVersion, normalizedCode),
+                        "not_cached", dataVersion, osmId, null,
+                        manifestUrl(dataVersion, osmId),
+                        triggerUrl(dataVersion, osmId),
                         null));
     }
 
-    @PostMapping(value = "/{dataVersion}/{code}", produces = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(value = "/{dataVersion}/{osmId}", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> triggerExtract(@PathVariable String dataVersion,
-                                            @PathVariable String code,
+                                            @PathVariable long osmId,
                                             HttpServletRequest request) {
-        ResponseEntity<?> versionError = checkVersion(dataVersion);
+        ResponseEntity<?> versionError = checkVersionAndCatalog(dataVersion);
         if (versionError != null) {
             return versionError;
         }
 
-        Optional<CountryInfo> countryOpt = catalogService.findCountry(code);
-        if (countryOpt.isEmpty()) {
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        if (regionOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
-                    .body(Map.of("error", "Unknown country code: " + code));
+                    .body(Map.of("error", "Unknown region OSM ID: " + osmId));
         }
-        CountryInfo country = countryOpt.get();
-        String clientIp = resolveClientIp(request);
+        RegionInfo region = regionOpt.get();
 
-        ExtractJobManager.TriggerResult result = jobManager.triggerBuild(dataVersion, country, clientIp);
+        // Aggregate regions need no build and do not consume per-IP build quota
+        if (!region.atomic()) {
+            ExtractManifest aggregateManifest = catalogService.buildAggregateManifest(
+                    dataVersion, region, metadataService.isHistoryAvailable());
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(aggregateManifest);
+        }
+
+        // Fast-path: already cached atomic extract does not need re-validation or rate-limit quota
+        Optional<ExtractManifest> alreadyCached = cacheManager.getManifest(dataVersion, osmId);
+        if (alreadyCached.isPresent()) {
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(alreadyCached.get());
+        }
+
+        try {
+            builderService.validateRegionForBuild(region);
+        } catch (ExtractBuilderService.InvalidExtractRegionException e) {
+            return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(Map.of("error", e.getMessage()));
+        }
+
+        String clientIp = resolveClientIp(request);
+        ExtractJobManager.TriggerResult result = jobManager.triggerBuild(dataVersion, region, clientIp);
         return switch (result.outcome()) {
             case READY -> ResponseEntity.ok()
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
@@ -186,8 +280,8 @@ public class ExtractController {
                     .header(HttpHeaders.RETRY_AFTER, "10")
                     .body(new ExtractStatusResponse(
                             result.jobStatus().name().toLowerCase(Locale.ROOT),
-                            dataVersion, country.code(), result.queuePosition(),
-                            manifestUrl(dataVersion, country.code()),
+                            dataVersion, region.osmId(), result.queuePosition(),
+                            manifestUrl(dataVersion, region.osmId()),
                             null, null));
             case RATE_LIMITED -> ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
@@ -200,13 +294,13 @@ public class ExtractController {
         };
     }
 
-    @GetMapping(value = "/{dataVersion}/{code}/parts/{partIndex}.bin",
+    @GetMapping(value = "/{dataVersion}/{osmId}/parts/{partIndex}.bin",
             produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     public ResponseEntity<StreamingResponseBody> downloadPart(@PathVariable String dataVersion,
-                                                              @PathVariable String code,
+                                                              @PathVariable long osmId,
                                                               @PathVariable int partIndex) {
         String currentVersion = metadataService.getDataVersion();
-        if ("unknown".equals(currentVersion)) {
+        if ("unknown".equals(currentVersion) || !catalogService.isCatalogLoaded()) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                     .build();
@@ -217,16 +311,15 @@ public class ExtractController {
                     .build();
         }
 
-        Optional<CountryInfo> countryOpt = catalogService.findCountry(code);
-        if (countryOpt.isEmpty()) {
+        Optional<RegionInfo> regionOpt = catalogService.findRegion(osmId);
+        if (regionOpt.isEmpty() || !regionOpt.get().atomic()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                     .build();
         }
-        String normalizedCode = countryOpt.get().code();
 
-        Optional<ExtractManifest> manifestOpt = cacheManager.getManifest(dataVersion, normalizedCode);
-        Optional<Path> archiveOpt = cacheManager.getArchivePath(dataVersion, normalizedCode);
+        Optional<ExtractManifest> manifestOpt = cacheManager.getManifest(dataVersion, osmId);
+        Optional<Path> archiveOpt = cacheManager.getArchivePath(dataVersion, osmId);
         if (manifestOpt.isEmpty() || archiveOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
@@ -234,7 +327,7 @@ public class ExtractController {
         }
 
         ExtractManifest manifest = manifestOpt.get();
-        if (partIndex < 0 || partIndex >= manifest.parts().size()) {
+        if (manifest.parts() == null || partIndex < 0 || partIndex >= manifest.parts().size()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
                     .build();
@@ -264,7 +357,7 @@ public class ExtractController {
                 outputStream.flush();
             } catch (Exception e) {
                 logger.debug("Streaming extract part {}/{}/{} interrupted: {}",
-                        dataVersion, normalizedCode, partIndex, e.getMessage());
+                        dataVersion, osmId, partIndex, e.getMessage());
                 throw e;
             }
         };
@@ -277,7 +370,22 @@ public class ExtractController {
                 .body(body);
     }
 
-    private ResponseEntity<?> checkVersion(String requestedVersion) {
+    private ResponseEntity<?> checkCatalogAndVersionLoaded() {
+        String currentVersion = metadataService.getDataVersion();
+        if ("unknown".equals(currentVersion)) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(Map.of("error", "Dataset metadata not loaded yet"));
+        }
+        if (!catalogService.isCatalogLoaded()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(Map.of("error", "Extract catalog not loaded (extract_catalog.json missing)"));
+        }
+        return null;
+    }
+
+    private ResponseEntity<?> checkVersionAndCatalog(String requestedVersion) {
         String currentVersion = metadataService.getDataVersion();
         if ("unknown".equals(currentVersion)) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
@@ -292,6 +400,11 @@ public class ExtractController {
                             "requestedVersion", requestedVersion,
                             "currentVersion", currentVersion));
         }
+        if (!catalogService.isCatalogLoaded()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .header(HttpHeaders.CACHE_CONTROL, NO_STORE)
+                    .body(Map.of("error", "Extract catalog not loaded (extract_catalog.json missing)"));
+        }
         return null;
     }
 
@@ -305,11 +418,21 @@ public class ExtractController {
         return request.getRemoteAddr();
     }
 
-    private static String manifestUrl(String dataVersion, String code) {
-        return String.format("/api/v1/extracts/%s/%s/manifest.json", dataVersion, code);
+    private static String aggregateEtag(String dataVersion, RegionInfo region) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update((dataVersion + ":" + region.osmId() + ":" + region.childOsmIds()).getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 not available", e);
+        }
     }
 
-    private static String triggerUrl(String dataVersion, String code) {
-        return String.format("/api/v1/extracts/%s/%s", dataVersion, code);
+    private static String manifestUrl(String dataVersion, long osmId) {
+        return String.format("/api/v1/extracts/%s/%d/manifest.json", dataVersion, osmId);
+    }
+
+    private static String triggerUrl(String dataVersion, long osmId) {
+        return String.format("/api/v1/extracts/%s/%d", dataVersion, osmId);
     }
 }

@@ -22,15 +22,12 @@ import com.dedicatedcode.paikka.flatbuffers.BuildingList;
 import com.dedicatedcode.paikka.flatbuffers.BuildingVersion;
 import com.dedicatedcode.paikka.flatbuffers.Geometry;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PreDestroy;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Point;
 import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
@@ -54,35 +51,13 @@ public class BuildingService {
     private final PaikkaConfiguration config;
     private final S2Helper s2Helper;
     private final DataStoreManager dataStoreManager;
-    private final boolean ownsDataStoreManager;
 
-    @Autowired
     public BuildingService(PaikkaConfiguration config, S2Helper s2Helper, DataStoreManager dataStoreManager) {
         this.config = config;
         this.s2Helper = s2Helper;
         this.dataStoreManager = dataStoreManager;
-        this.ownsDataStoreManager = false;
     }
 
-    public BuildingService(PaikkaConfiguration config, S2Helper s2Helper) {
-        this.config = config;
-        this.s2Helper = s2Helper;
-        this.dataStoreManager = new DataStoreManager(config, new ObjectMapper());
-        this.ownsDataStoreManager = true;
-    }
-
-    public synchronized void reloadDatabase() {
-        logger.info("Reloading buildings database...");
-        dataStoreManager.reload();
-    }
-
-    @PreDestroy
-    public synchronized void closeDatabase() {
-        if (ownsDataStoreManager) {
-            dataStoreManager.close();
-        }
-    }
-    
     /**
      * Creates a request-scoped lookup context. Reuse it for all results of one
      * reverse geocoding request so each building shard is read and indexed once.
@@ -185,7 +160,7 @@ public class BuildingService {
         }
     }
 
-    private List<byte[]> readBuildingShardData(long shardId) throws RocksDBException {
+    private List<byte[]> readBuildingShardData(long shardId) {
         byte[] key = s2Helper.longToByteArray(shardId);
         return dataStoreManager.withReadLock(snapshot -> {
             List<byte[]> payloads = new ArrayList<>(1);

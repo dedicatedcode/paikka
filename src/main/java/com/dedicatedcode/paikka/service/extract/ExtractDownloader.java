@@ -18,10 +18,11 @@ package com.dedicatedcode.paikka.service.extract;
 
 import com.dedicatedcode.paikka.service.DataStoreManager;
 import com.dedicatedcode.paikka.service.PaikkaMetadata;
-import com.dedicatedcode.paikka.service.extract.ExtractModels.CountrySummary;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.ChildRegionRef;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractCatalog;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractManifest;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractPart;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionSummary;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
@@ -44,16 +45,19 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 /**
  * Client for downloading, verifying, and unpacking chunked regional extracts from a
- * Paikka server into {@code <dataDir>/extracts/<REGION>/}.
+ * Paikka server into {@code <dataDir>/extracts/<osmId>/}. Supports both atomic regions
+ * and aggregate country regions (recursively expanding {@code children[]}).
  */
 public class ExtractDownloader {
 
@@ -87,20 +91,20 @@ public class ExtractDownloader {
         this.defaultPollInterval = defaultPollInterval;
     }
 
-    public SyncResult downloadExtracts(String sourceUrl, List<String> rawRegionCodes, Path dataDir)
+    public SyncResult downloadExtracts(String sourceUrl, List<String> rawRegionIds, Path dataDir)
             throws IOException, InterruptedException {
-        return downloadExtracts(sourceUrl, rawRegionCodes, dataDir, null);
+        return downloadExtracts(sourceUrl, rawRegionIds, dataDir, null);
     }
 
     public SyncResult downloadExtracts(String sourceUrl,
-                                       List<String> rawRegionCodes,
+                                       List<String> rawRegionIds,
                                        Path dataDir,
                                        Runnable onRegionInstalled)
             throws IOException, InterruptedException {
         String baseUrl = normalizeBaseUrl(sourceUrl);
-        Set<String> regionCodes = normalizeRegionCodes(rawRegionCodes);
-        if (regionCodes.isEmpty()) {
-            throw new IllegalArgumentException("At least one country code must be specified");
+        Set<Long> requestedIds = parseRegionIds(rawRegionIds);
+        if (requestedIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one region OSM ID must be specified");
         }
 
         ExtractCatalog catalog = fetchCatalog(baseUrl);
@@ -108,43 +112,95 @@ public class ExtractDownloader {
             throw new IOException("Upstream server does not have a valid dataVersion yet");
         }
 
-        Set<String> availableCodes = new LinkedHashSet<>();
-        if (catalog.countries() != null) {
-            for (CountrySummary country : catalog.countries()) {
-                if (country.code() != null) {
-                    availableCodes.add(country.code().toUpperCase(Locale.ROOT));
-                }
+        Map<Long, RegionSummary> regionsById = new HashMap<>();
+        if (catalog.regions() != null) {
+            for (RegionSummary region : catalog.regions()) {
+                regionsById.put(region.osmId(), region);
             }
         }
-        for (String code : regionCodes) {
-            if (!availableCodes.contains(code)) {
-                throw new IllegalArgumentException("Country code '" + code + "' is not available on " + baseUrl);
+        for (long osmId : requestedIds) {
+            if (!regionsById.containsKey(osmId)) {
+                throw new IllegalArgumentException("Region OSM ID " + osmId + " is not available on " + baseUrl);
             }
         }
 
+        Set<Long> atomicIds = expandToAtomicRegions(baseUrl, catalog.dataVersion(), requestedIds, regionsById);
         Path extractsRoot = dataDir.resolve(DataStoreManager.EXTRACTS_SUBDIR);
         Files.createDirectories(extractsRoot);
 
-        List<String> downloaded = new ArrayList<>();
-        List<String> skipped = new ArrayList<>();
+        List<Long> downloaded = new ArrayList<>();
+        List<Long> skipped = new ArrayList<>();
 
-        for (String code : regionCodes) {
-            if (isAlreadyAtVersion(extractsRoot.resolve(code), catalog.dataVersion())) {
-                logger.info("Extract {} is already at version {}, skipping download", code, catalog.dataVersion());
-                skipped.add(code);
+        for (long osmId : atomicIds) {
+            if (isAlreadyAtVersion(extractsRoot.resolve(String.valueOf(osmId)), catalog.dataVersion())) {
+                logger.info("Extract {} is already at version {}, skipping download", osmId, catalog.dataVersion());
+                skipped.add(osmId);
                 continue;
             }
 
-            logger.info("Syncing regional extract {} (version={}) from {}", code, catalog.dataVersion(), baseUrl);
-            ExtractManifest manifest = fetchOrTriggerManifest(baseUrl, catalog.dataVersion(), code);
-            downloadAndUnpack(baseUrl, extractsRoot, code, manifest);
-            downloaded.add(code);
+            logger.info("Syncing regional extract {} (version={}) from {}", osmId, catalog.dataVersion(), baseUrl);
+            ExtractManifest manifest = fetchOrTriggerManifest(baseUrl, catalog.dataVersion(), osmId);
+            if (manifest.aggregate()) {
+                throw new IOException("Expected atomic manifest for region " + osmId + " but received aggregate manifest");
+            }
+            downloadAndUnpack(baseUrl, extractsRoot, osmId, manifest);
+            downloaded.add(osmId);
             if (onRegionInstalled != null) {
                 onRegionInstalled.run();
             }
         }
 
         return new SyncResult(catalog.dataVersion(), List.copyOf(downloaded), List.copyOf(skipped));
+    }
+
+    private Set<Long> expandToAtomicRegions(String baseUrl,
+                                            String dataVersion,
+                                            Set<Long> requestedIds,
+                                            Map<Long, RegionSummary> regionsById)
+            throws IOException, InterruptedException {
+        Set<Long> atomicIds = new LinkedHashSet<>();
+        Set<Long> visited = new HashSet<>();
+        for (long osmId : requestedIds) {
+            collectAtomicRegions(baseUrl, dataVersion, osmId, regionsById, visited, atomicIds);
+        }
+        return atomicIds;
+    }
+
+    private void collectAtomicRegions(String baseUrl,
+                                      String dataVersion,
+                                      long osmId,
+                                      Map<Long, RegionSummary> regionsById,
+                                      Set<Long> visited,
+                                      Set<Long> outAtomicIds) throws IOException, InterruptedException {
+        if (!visited.add(osmId)) {
+            return;
+        }
+        RegionSummary summary = regionsById.get(osmId);
+        if (summary != null && summary.atomic()) {
+            outAtomicIds.add(osmId);
+            return;
+        }
+
+        // Fetch the immutable aggregate manifest to resolve its authoritative children[] list
+        String manifestUrl = String.format("%s/api/v1/extracts/%s/%d/manifest.json", baseUrl, dataVersion, osmId);
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(manifestUrl))
+                .timeout(Duration.ofSeconds(60))
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException("Failed to fetch aggregate manifest for region " + osmId
+                    + " (HTTP " + response.statusCode() + "): " + response.body());
+        }
+        ExtractManifest manifest = objectMapper.readValue(response.body(), ExtractManifest.class);
+        if (!manifest.aggregate() || manifest.children() == null || manifest.children().isEmpty()) {
+            outAtomicIds.add(osmId);
+            return;
+        }
+        for (ChildRegionRef child : manifest.children()) {
+            collectAtomicRegions(baseUrl, dataVersion, child.osmId(), regionsById, visited, outAtomicIds);
+        }
     }
 
     private boolean isAlreadyAtVersion(Path regionDir, String expectedVersion) {
@@ -174,10 +230,10 @@ public class ExtractDownloader {
         return objectMapper.readValue(response.body(), ExtractCatalog.class);
     }
 
-    private ExtractManifest fetchOrTriggerManifest(String baseUrl, String dataVersion, String code)
+    private ExtractManifest fetchOrTriggerManifest(String baseUrl, String dataVersion, long osmId)
             throws IOException, InterruptedException {
-        String manifestPath = String.format("%s/api/v1/extracts/%s/%s/manifest.json", baseUrl, dataVersion, code);
-        String triggerPath = String.format("%s/api/v1/extracts/%s/%s", baseUrl, dataVersion, code);
+        String manifestPath = String.format("%s/api/v1/extracts/%s/%d/manifest.json", baseUrl, dataVersion, osmId);
+        String triggerPath = String.format("%s/api/v1/extracts/%s/%d", baseUrl, dataVersion, osmId);
 
         long deadlineNanos = System.nanoTime() + maxBuildWait.toNanos();
         boolean triggered = false;
@@ -199,9 +255,9 @@ public class ExtractDownloader {
             }
             if (status == 404) {
                 if (triggered) {
-                    throw new IOException("Extract " + code + " remained unavailable after triggering build");
+                    throw new IOException("Extract " + osmId + " remained unavailable after triggering build");
                 }
-                logger.info("Extract {}/{} not cached upstream; requesting build...", dataVersion, code);
+                logger.info("Extract {}/{} not cached upstream; requesting build...", dataVersion, osmId);
                 HttpRequest postRequest = HttpRequest.newBuilder()
                         .uri(URI.create(triggerPath))
                         .timeout(Duration.ofSeconds(60))
@@ -214,35 +270,35 @@ public class ExtractDownloader {
                 }
                 if (postStatus == 202) {
                     triggered = true;
-                    sleepBeforeRetry(postResp, deadlineNanos, code);
+                    sleepBeforeRetry(postResp, deadlineNanos, osmId);
                     continue;
                 }
                 if (postStatus == 429 || postStatus == 503) {
-                    logger.warn("Upstream returned HTTP {} for {}; retrying after backoff...", postStatus, code);
-                    sleepBeforeRetry(postResp, deadlineNanos, code);
+                    logger.warn("Upstream returned HTTP {} for {}; retrying after backoff...", postStatus, osmId);
+                    sleepBeforeRetry(postResp, deadlineNanos, osmId);
                     continue;
                 }
-                throw new IOException("Failed to trigger extract build for " + code
+                throw new IOException("Failed to trigger extract build for " + osmId
                         + " (HTTP " + postStatus + "): " + postResp.body());
             }
             if (status == 202) {
                 triggered = true;
-                sleepBeforeRetry(response, deadlineNanos, code);
+                sleepBeforeRetry(response, deadlineNanos, osmId);
                 continue;
             }
             if (status == 429 || status == 503) {
-                sleepBeforeRetry(response, deadlineNanos, code);
+                sleepBeforeRetry(response, deadlineNanos, osmId);
                 continue;
             }
-            throw new IOException("Unexpected response fetching manifest for " + code
+            throw new IOException("Unexpected response fetching manifest for " + osmId
                     + " (HTTP " + status + "): " + response.body());
         }
     }
 
-    private void sleepBeforeRetry(HttpResponse<?> response, long deadlineNanos, String code)
+    private void sleepBeforeRetry(HttpResponse<?> response, long deadlineNanos, long osmId)
             throws IOException, InterruptedException {
         if (System.nanoTime() >= deadlineNanos) {
-            throw new IOException("Timed out waiting for extract " + code + " to finish building");
+            throw new IOException("Timed out waiting for extract " + osmId + " to finish building");
         }
         long waitMillis = defaultPollInterval.toMillis();
         String retryAfter = response.headers().firstValue("Retry-After").orElse(null);
@@ -259,12 +315,15 @@ public class ExtractDownloader {
         Thread.sleep(waitMillis);
     }
 
-    private void downloadAndUnpack(String baseUrl, Path extractsRoot, String code, ExtractManifest manifest)
-            throws IOException, InterruptedException {
+    private void downloadAndUnpack(String baseUrl, Path extractsRoot, long osmId, ExtractManifest manifest)
+            throws IOException {
+        if (manifest.parts() == null || manifest.parts().isEmpty() || manifest.totalBytes() == null) {
+            throw new IOException("Extract manifest for " + osmId + " contains no downloadable parts");
+        }
         String runId = UUID.randomUUID().toString();
-        Path stagingDir = extractsRoot.resolve(".tmp-" + code + "-" + runId);
-        Path tempChunkFile = extractsRoot.resolve(".chunk-" + code + "-" + runId + ".bin");
-        Path targetDir = extractsRoot.resolve(code);
+        Path stagingDir = extractsRoot.resolve(".tmp-" + osmId + "-" + runId);
+        Path tempChunkFile = extractsRoot.resolve(".chunk-" + osmId + "-" + runId + ".bin");
+        Path targetDir = extractsRoot.resolve(String.valueOf(osmId));
 
         Files.createDirectories(stagingDir);
         try {
@@ -285,18 +344,18 @@ public class ExtractDownloader {
             }
 
             if (streamedBytes != manifest.totalBytes()) {
-                throw new IOException("Extract archive size mismatch for " + code
+                throw new IOException("Extract archive size mismatch for " + osmId
                         + ": expected " + manifest.totalBytes() + ", got " + streamedBytes);
             }
             String actualSha256 = HexFormat.of().formatHex(overallDigest.digest());
             if (!actualSha256.equalsIgnoreCase(manifest.sha256())) {
-                throw new IOException("Extract archive SHA-256 mismatch for " + code
+                throw new IOException("Extract archive SHA-256 mismatch for " + osmId
                         + ": expected " + manifest.sha256() + ", got " + actualSha256);
             }
 
             swapDirectory(stagingDir, targetDir);
-            logger.info("Installed regional extract {} (version={}, {} bytes, {} parts)",
-                    code, manifest.dataVersion(), manifest.totalBytes(), manifest.parts().size());
+            logger.info("Installed regional extract {} ({}, version={}, {} bytes, {} parts)",
+                    osmId, manifest.regionName(), manifest.dataVersion(), manifest.totalBytes(), manifest.parts().size());
         } catch (IOException | RuntimeException e) {
             ExtractCacheManager.deleteRecursively(stagingDir);
             throw e;
@@ -370,23 +429,33 @@ public class ExtractDownloader {
         return trimmed;
     }
 
-    private static Set<String> normalizeRegionCodes(List<String> rawRegionCodes) {
-        Set<String> codes = new LinkedHashSet<>();
-        if (rawRegionCodes == null) {
-            return codes;
+    private static Set<Long> parseRegionIds(List<String> rawRegionIds) {
+        Set<Long> ids = new LinkedHashSet<>();
+        if (rawRegionIds == null) {
+            return ids;
         }
-        for (String raw : rawRegionCodes) {
+        for (String raw : rawRegionIds) {
             if (raw == null || raw.isBlank()) {
                 continue;
             }
             for (String token : raw.split(",")) {
-                String trimmed = token.trim().toUpperCase(Locale.ROOT);
-                if (!trimmed.isEmpty()) {
-                    codes.add(trimmed);
+                String trimmed = token.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
                 }
+                long osmId;
+                try {
+                    osmId = Long.parseLong(trimmed);
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Invalid region OSM ID '" + trimmed + "' (expected positive numeric OSM relation ID)", e);
+                }
+                if (osmId <= 0L) {
+                    throw new IllegalArgumentException("Invalid region OSM ID '" + trimmed + "' (must be positive)");
+                }
+                ids.add(osmId);
             }
         }
-        return codes;
+        return ids;
     }
 
     private static MessageDigest newSha256() {
@@ -397,7 +466,7 @@ public class ExtractDownloader {
         }
     }
 
-    public record SyncResult(String dataVersion, List<String> downloadedRegions, List<String> skippedRegions) {
+    public record SyncResult(String dataVersion, List<Long> downloadedRegions, List<Long> skippedRegions) {
     }
 
     /**

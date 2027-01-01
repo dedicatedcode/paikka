@@ -447,9 +447,12 @@ public class PaikkaConfiguration {
         private String cacheDir = "./extract-cache";
         private long maxCacheSizeGb = 20;
         private int chunkSizeMb = 64;
-        private int maxQueueSize = 8;
-        private int buildsPerIpPerHour = 3;
+        private int maxQueueSize = 32;
+        private int buildsPerIpPerHour = 60;
         private boolean trustCloudflareIp = false;
+        private double maxCoveringAreaKm2 = 5_000_000.0;
+        private double minSubdivisionAreaKm2 = 10_000.0;
+        private double minSubdivisionCoverageRatio = 0.5;
         @Name("sync")
         private SyncConfiguration sync = new SyncConfiguration();
 
@@ -507,6 +510,30 @@ public class PaikkaConfiguration {
 
         public void setTrustCloudflareIp(boolean trustCloudflareIp) {
             this.trustCloudflareIp = trustCloudflareIp;
+        }
+
+        public double getMaxCoveringAreaKm2() {
+            return maxCoveringAreaKm2;
+        }
+
+        public void setMaxCoveringAreaKm2(double maxCoveringAreaKm2) {
+            this.maxCoveringAreaKm2 = Math.max(1.0, maxCoveringAreaKm2);
+        }
+
+        public double getMinSubdivisionAreaKm2() {
+            return minSubdivisionAreaKm2;
+        }
+
+        public void setMinSubdivisionAreaKm2(double minSubdivisionAreaKm2) {
+            this.minSubdivisionAreaKm2 = Math.max(0.0, minSubdivisionAreaKm2);
+        }
+
+        public double getMinSubdivisionCoverageRatio() {
+            return minSubdivisionCoverageRatio;
+        }
+
+        public void setMinSubdivisionCoverageRatio(double minSubdivisionCoverageRatio) {
+            this.minSubdivisionCoverageRatio = Math.clamp(minSubdivisionCoverageRatio, 0.0, 1.0);
         }
 
         public SyncConfiguration getSync() {

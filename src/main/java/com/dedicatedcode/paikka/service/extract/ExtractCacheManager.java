@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
@@ -35,7 +36,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -50,8 +50,8 @@ import java.util.stream.Stream;
  *   <cacheDir>/
  *     .staging/                   (ephemeral build dirs, cleaned on startup)
  *     <dataVersion>/
- *       DE.tar
- *       DE.manifest.json
+ *       62422.tar
+ *       62422.manifest.json
  * </pre>
  */
 @Service
@@ -67,9 +67,10 @@ public class ExtractCacheManager {
     private final long maxCacheBytes;
     private final ObjectMapper objectMapper;
     private final Map<CacheKey, Long> lastAccessNanos = new ConcurrentHashMap<>();
+    private final Map<CacheKey, ExtractManifest> manifestIndex = new ConcurrentHashMap<>();
     private final Object evictionLock = new Object();
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @Autowired
     public ExtractCacheManager(PaikkaConfiguration config, ObjectMapper objectMapper) {
         this(Paths.get(config.getExtractsConfiguration().getCacheDir()).toAbsolutePath().normalize(),
                 config.getExtractsConfiguration().getMaxCacheSizeGb() * GIGABYTE,
@@ -103,15 +104,28 @@ public class ExtractCacheManager {
                 try (Stream<Path> files = Files.list(versionDir)) {
                     for (Path file : files.toList()) {
                         String name = file.getFileName().toString();
-                        if (name.endsWith(".tar") && Files.isRegularFile(file)) {
-                            String code = name.substring(0, name.length() - 4).toUpperCase(Locale.ROOT);
-                            Path manifest = manifestPath(version, code);
-                            if (Files.isRegularFile(manifest)) {
+                        if (!name.endsWith(".tar") || !Files.isRegularFile(file)) {
+                            continue;
+                        }
+                        Long osmId = parseOsmId(name.substring(0, name.length() - 4));
+                        if (osmId == null) {
+                            continue;
+                        }
+                        Path manifestFile = manifestPath(version, osmId);
+                        if (Files.isRegularFile(manifestFile)) {
+                            try {
+                                ExtractManifest manifest = objectMapper.readValue(manifestFile.toFile(), ExtractManifest.class);
                                 long mtime = Files.getLastModifiedTime(file).toMillis() * 1_000_000L;
-                                lastAccessNanos.put(new CacheKey(version, code), mtime);
-                            } else {
+                                CacheKey key = new CacheKey(version, osmId);
+                                lastAccessNanos.put(key, mtime);
+                                manifestIndex.put(key, manifest);
+                            } catch (IOException e) {
+                                logger.warn("Removing corrupt cached extract manifest {}: {}", manifestFile, e.getMessage());
+                                Files.deleteIfExists(manifestFile);
                                 Files.deleteIfExists(file);
                             }
+                        } else {
+                            Files.deleteIfExists(file);
                         }
                     }
                 }
@@ -120,16 +134,25 @@ public class ExtractCacheManager {
         evictIfNeeded(null);
     }
 
-    public Optional<ExtractManifest> getManifest(String dataVersion, String rawCode) {
-        String code = normalizeCode(rawCode);
-        Path manifestFile = manifestPath(dataVersion, code);
-        Path archiveFile = archivePath(dataVersion, code);
+    public Optional<ExtractManifest> getManifest(String dataVersion, long osmId) {
+        validateOsmId(osmId);
+        Path manifestFile = manifestPath(dataVersion, osmId);
+        Path archiveFile = archivePath(dataVersion, osmId);
+        CacheKey key = new CacheKey(dataVersion, osmId);
         if (!Files.isRegularFile(manifestFile) || !Files.isRegularFile(archiveFile)) {
+            manifestIndex.remove(key);
+            lastAccessNanos.remove(key);
             return Optional.empty();
+        }
+        ExtractManifest indexed = manifestIndex.get(key);
+        if (indexed != null) {
+            touch(dataVersion, osmId);
+            return Optional.of(indexed);
         }
         try {
             ExtractManifest manifest = objectMapper.readValue(manifestFile.toFile(), ExtractManifest.class);
-            touch(dataVersion, code);
+            manifestIndex.put(key, manifest);
+            touch(dataVersion, osmId);
             return Optional.of(manifest);
         } catch (IOException e) {
             logger.warn("Failed to read extract manifest {}: {}", manifestFile, e.getMessage());
@@ -137,45 +160,67 @@ public class ExtractCacheManager {
         }
     }
 
-    public Optional<Path> getArchivePath(String dataVersion, String rawCode) {
-        String code = normalizeCode(rawCode);
-        Path archiveFile = archivePath(dataVersion, code);
+    public List<ExtractManifest> listCachedManifests(String dataVersion) {
+        List<ExtractManifest> results = new ArrayList<>();
+        for (Map.Entry<CacheKey, ExtractManifest> entry : manifestIndex.entrySet()) {
+            if (!entry.getKey().dataVersion().equals(dataVersion)) {
+                continue;
+            }
+            Path archiveFile = archivePath(dataVersion, entry.getKey().osmId());
+            if (Files.isRegularFile(archiveFile)) {
+                results.add(entry.getValue());
+            } else {
+                manifestIndex.remove(entry.getKey());
+                lastAccessNanos.remove(entry.getKey());
+            }
+        }
+        results.sort(Comparator.comparingLong(ExtractManifest::osmId));
+        return List.copyOf(results);
+    }
+
+    public Optional<Path> getArchivePath(String dataVersion, long osmId) {
+        validateOsmId(osmId);
+        Path archiveFile = archivePath(dataVersion, osmId);
         if (!Files.isRegularFile(archiveFile)) {
+            CacheKey key = new CacheKey(dataVersion, osmId);
+            manifestIndex.remove(key);
+            lastAccessNanos.remove(key);
             return Optional.empty();
         }
-        touch(dataVersion, code);
+        touch(dataVersion, osmId);
         return Optional.of(archiveFile);
     }
 
-    public Path createStagingDir(String rawCode) throws IOException {
-        String code = normalizeCode(rawCode);
-        Path staging = cacheRoot.resolve(STAGING_DIR_NAME).resolve(code + "-" + UUID.randomUUID());
+    public Path createStagingDir(long osmId) throws IOException {
+        validateOsmId(osmId);
+        Path staging = cacheRoot.resolve(STAGING_DIR_NAME).resolve(osmId + "-" + UUID.randomUUID());
         Files.createDirectories(staging);
         return staging;
     }
 
     public ExtractManifest commitExtract(String dataVersion,
-                                         String rawCode,
+                                         long osmId,
                                          Path tempArchivePath,
                                          ExtractManifest manifest) throws IOException {
-        String code = normalizeCode(rawCode);
+        validateOsmId(osmId);
         Path versionDir = versionDir(dataVersion);
         Files.createDirectories(versionDir);
 
-        Path targetArchive = archivePath(dataVersion, code);
-        Path targetManifest = manifestPath(dataVersion, code);
-        Path tempManifest = versionDir.resolve(code + ".manifest.json." + UUID.randomUUID() + ".tmp");
+        Path targetArchive = archivePath(dataVersion, osmId);
+        Path targetManifest = manifestPath(dataVersion, osmId);
+        Path tempManifest = versionDir.resolve(osmId + ".manifest.json." + UUID.randomUUID() + ".tmp");
 
         synchronized (evictionLock) {
             moveAtomically(tempArchivePath, targetArchive);
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(tempManifest.toFile(), manifest);
             moveAtomically(tempManifest, targetManifest);
-            CacheKey key = new CacheKey(dataVersion, code);
+            CacheKey key = new CacheKey(dataVersion, osmId);
             lastAccessNanos.put(key, System.nanoTime());
+            manifestIndex.put(key, manifest);
             evictIfNeeded(key);
         }
         logger.info("Committed cached extract {}/{} ({} bytes, {} parts)",
-                dataVersion, code, manifest.totalBytes(), manifest.parts().size());
+                dataVersion, osmId, manifest.totalBytes(), manifest.parts() != null ? manifest.parts().size() : 0);
         return manifest;
     }
 
@@ -194,6 +239,7 @@ public class ExtractCacheManager {
                         logger.info("Purging stale extract cache directory for version {}", name);
                         deleteRecursively(dir);
                         lastAccessNanos.keySet().removeIf(k -> k.dataVersion().equals(name));
+                        manifestIndex.keySet().removeIf(k -> k.dataVersion().equals(name));
                     }
                 }
             } catch (IOException e) {
@@ -221,12 +267,13 @@ public class ExtractCacheManager {
                     Files.deleteIfExists(entry.manifestFile());
                     Files.deleteIfExists(entry.archiveFile());
                     lastAccessNanos.remove(entry.key());
+                    manifestIndex.remove(entry.key());
                     totalBytes -= entry.sizeBytes();
                     logger.info("Evicted cached extract {}/{} ({} bytes) to stay within {} GB limit",
-                            entry.key().dataVersion(), entry.key().code(), entry.sizeBytes(), maxCacheBytes / GIGABYTE);
+                            entry.key().dataVersion(), entry.key().osmId(), entry.sizeBytes(), maxCacheBytes / GIGABYTE);
                 } catch (IOException e) {
                     logger.warn("Failed to evict extract {}/{}: {}",
-                            entry.key().dataVersion(), entry.key().code(), e.getMessage());
+                            entry.key().dataVersion(), entry.key().osmId(), e.getMessage());
                 }
             }
         }
@@ -272,11 +319,14 @@ public class ExtractCacheManager {
                         if (!name.endsWith(".tar") || !Files.isRegularFile(file)) {
                             continue;
                         }
-                        String code = name.substring(0, name.length() - 4).toUpperCase(Locale.ROOT);
-                        CacheKey key = new CacheKey(version, code);
+                        Long osmId = parseOsmId(name.substring(0, name.length() - 4));
+                        if (osmId == null) {
+                            continue;
+                        }
+                        CacheKey key = new CacheKey(version, osmId);
                         long size = Files.size(file);
                         long access = lastAccessNanos.getOrDefault(key, 0L);
-                        entries.add(new DiskEntry(key, file, manifestPath(version, code), size, access));
+                        entries.add(new DiskEntry(key, file, manifestPath(version, osmId), size, access));
                     }
                 }
             }
@@ -286,8 +336,8 @@ public class ExtractCacheManager {
         return entries;
     }
 
-    private void touch(String dataVersion, String code) {
-        lastAccessNanos.put(new CacheKey(dataVersion, code), System.nanoTime());
+    private void touch(String dataVersion, long osmId) {
+        lastAccessNanos.put(new CacheKey(dataVersion, osmId), System.nanoTime());
     }
 
     private Path versionDir(String dataVersion) {
@@ -295,16 +345,27 @@ public class ExtractCacheManager {
         return cacheRoot.resolve(safeVersion);
     }
 
-    private Path archivePath(String dataVersion, String code) {
-        return versionDir(dataVersion).resolve(code + ".tar");
+    private Path archivePath(String dataVersion, long osmId) {
+        return versionDir(dataVersion).resolve(osmId + ".tar");
     }
 
-    private Path manifestPath(String dataVersion, String code) {
-        return versionDir(dataVersion).resolve(code + ".manifest.json");
+    private Path manifestPath(String dataVersion, long osmId) {
+        return versionDir(dataVersion).resolve(osmId + ".manifest.json");
     }
 
-    private static String normalizeCode(String rawCode) {
-        return rawCode.trim().toUpperCase(Locale.ROOT);
+    private static void validateOsmId(long osmId) {
+        if (osmId <= 0L) {
+            throw new IllegalArgumentException("Invalid region OSM ID: " + osmId);
+        }
+    }
+
+    private static Long parseOsmId(String stem) {
+        try {
+            long parsed = Long.parseLong(stem);
+            return parsed > 0L ? parsed : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static String sanitizePathSegment(String value) {
@@ -322,7 +383,7 @@ public class ExtractCacheManager {
         }
     }
 
-    public record CacheKey(String dataVersion, String code) {
+    public record CacheKey(String dataVersion, long osmId) {
     }
 
     private record DiskEntry(CacheKey key, Path archiveFile, Path manifestFile, long sizeBytes, long lastAccessNanos) {

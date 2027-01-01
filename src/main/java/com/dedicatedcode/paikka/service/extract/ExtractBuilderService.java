@@ -28,15 +28,13 @@ import com.dedicatedcode.paikka.service.MetadataService;
 import com.dedicatedcode.paikka.service.PaikkaMetadata;
 import com.dedicatedcode.paikka.service.S2Geometry;
 import com.dedicatedcode.paikka.service.S2Helper;
-import com.dedicatedcode.paikka.service.extract.ExtractModels.CountryInfo;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractManifest;
 import com.dedicatedcode.paikka.service.extract.ExtractModels.ExtractPart;
+import com.dedicatedcode.paikka.service.extract.ExtractModels.RegionInfo;
 import com.dedicatedcode.paikka.service.geometry.GeometryCodec;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.geometry.S2CellId;
 import com.google.common.geometry.S2CellUnion;
-import com.google.common.geometry.S2LatLng;
-import com.google.common.geometry.S2LatLngRect;
 import com.google.common.geometry.S2Polygon;
 import com.google.common.geometry.S2RegionCoverer;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -82,7 +80,7 @@ import java.util.TreeMap;
 import java.util.stream.Stream;
 
 /**
- * Extracts a self-contained country dataset directly from the live planet RocksDB stores
+ * Extracts a self-contained atomic regional dataset directly from the live planet RocksDB stores
  * using S2 Hilbert-curve range seeks and RocksDB {@link SstFileWriter} ingestion, then
  * packages it as an uncompressed tar with pre-hashed fixed-size chunk metadata.
  */
@@ -119,19 +117,49 @@ public class ExtractBuilderService {
         this.objectMapper = objectMapper;
     }
 
-    public ExtractManifest buildExtract(String expectedDataVersion, CountryInfo country) throws IOException {
+    /**
+     * Fast synchronous validation before enqueuing a build: verifies the region is atomic,
+     * has valid geometry in {@code boundaries} RocksDB, and does not exceed the configured
+     * covering-area cap.
+     */
+    public void validateRegionForBuild(RegionInfo region) {
+        if (!region.atomic()) {
+            throw new InvalidExtractRegionException("Region " + region.osmId() + " is an aggregate region and cannot be built directly");
+        }
+        double maxAreaKm2 = config.getExtractsConfiguration().getMaxCoveringAreaKm2();
+        if (region.areaKm2() > maxAreaKm2) {
+            throw new InvalidExtractRegionException(String.format(
+                    "Region %d (%s) area %.1f km^2 exceeds maximum allowed %.1f km^2",
+                    region.osmId(), region.name(), region.areaKm2(), maxAreaKm2));
+        }
+        dataStoreManager.withReadLock(snapshot -> {
+            if (!snapshot.hasBoundariesDb() || !snapshot.hasPoiDb()) {
+                throw new IllegalStateException("Required RocksDB stores are not loaded");
+            }
+            PaikkaMetadata sourceMeta = metadataService.getPrimaryMetadata();
+            boolean historyEnabled = sourceMeta != null && Boolean.TRUE.equals(sourceMeta.historyEnabled());
+            S2CellUnion covering = computeRegionCovering(snapshot, region, historyEnabled);
+            enforceCoveringAreaCap(region, covering);
+            return null;
+        });
+    }
+
+    public ExtractManifest buildExtract(String expectedDataVersion, RegionInfo region) throws IOException {
+        if (!region.atomic()) {
+            throw new InvalidExtractRegionException("Region " + region.osmId() + " is an aggregate region");
+        }
         long start = System.currentTimeMillis();
-        Path stagingRoot = cacheManager.createStagingDir(country.code());
+        Path stagingRoot = cacheManager.createStagingDir(region.osmId());
         Path datasetDir = stagingRoot.resolve("dataset");
         Path sstTempDir = stagingRoot.resolve("sst");
-        Path tempTarPath = stagingRoot.resolve(country.code() + ".tar.tmp");
+        Path tempTarPath = stagingRoot.resolve(region.osmId() + ".tar.tmp");
 
         try {
             Files.createDirectories(datasetDir);
             Files.createDirectories(sstTempDir);
 
-            logger.info("Starting regional extract build for {} ({}) at dataVersion={}",
-                    country.code(), country.name(), expectedDataVersion);
+            logger.info("Starting regional extract build for osmId={} ({}, level={}) at dataVersion={}",
+                    region.osmId(), region.name(), region.adminLevel(), expectedDataVersion);
 
             BuildOutput buildOutput = dataStoreManager.withReadLock(snapshot -> {
                 checkNotCancelled(expectedDataVersion);
@@ -142,12 +170,15 @@ public class ExtractBuilderService {
                 PaikkaMetadata sourceMeta = metadataService.getPrimaryMetadata();
                 boolean historyEnabled = sourceMeta != null && Boolean.TRUE.equals(sourceMeta.historyEnabled());
 
-                S2CellUnion covering = computeCountryCovering(snapshot, country, historyEnabled);
-                if (covering.size() == 0) {
-                    throw new IllegalStateException("Could not compute S2 covering for country " + country.code());
+                S2CellUnion covering = computeRegionCovering(snapshot, region, historyEnabled);
+                enforceCoveringAreaCap(region, covering);
+
+                Set<Long> referencedBoundaries = new HashSet<>();
+                referencedBoundaries.add(region.osmId());
+                if (region.parentOsmId() != null && region.parentOsmId() > 0L) {
+                    referencedBoundaries.add(region.parentOsmId());
                 }
 
-                Set<Long> referencedBoundaries = new HashSet<>(country.osmIds());
                 long poiShardsCopied = extractShardsByCovering(
                         snapshot,
                         true,
@@ -188,7 +219,7 @@ public class ExtractBuilderService {
                         sourceMeta != null && sourceMeta.importTimestamp() != null
                                 ? sourceMeta.importTimestamp() : Instant.now().toString(),
                         expectedDataVersion,
-                        List.of("extract:" + country.code()),
+                        List.of("extract:" + region.osmId()),
                         sourceMeta != null && sourceMeta.gridLevel() != null
                                 ? sourceMeta.gridLevel() : S2Helper.GRID_LEVEL,
                         sourceMeta != null && sourceMeta.paikkaVersion() != null
@@ -198,9 +229,11 @@ public class ExtractBuilderService {
                         historyEnabled,
                         sourceMeta != null && sourceMeta.historySchemaVersion() != null
                                 ? sourceMeta.historySchemaVersion() : 0,
-                        country.code(),
-                        country.name(),
-                        country.bounds(),
+                        region.osmId(),
+                        region.adminLevel(),
+                        region.countryCode(),
+                        region.name(),
+                        region.bounds(),
                         coveringCellIds
                 );
                 objectMapper.writerWithDefaultPrettyPrinter()
@@ -213,26 +246,30 @@ public class ExtractBuilderService {
 
             int chunkSizeBytes = config.getExtractsConfiguration().getChunkSizeMb() * 1024 * 1024;
             TarPackageResult tarResult = packageDirectoryToTar(
-                    datasetDir, tempTarPath, expectedDataVersion, country.code(), chunkSizeBytes);
+                    datasetDir, tempTarPath, expectedDataVersion, region.osmId(), chunkSizeBytes);
 
             checkNotCancelled(expectedDataVersion);
 
             ExtractManifest manifest = new ExtractManifest(
                     expectedDataVersion,
-                    country.code(),
-                    country.name(),
+                    region.osmId(),
+                    region.name(),
+                    region.adminLevel(),
+                    region.countryCode(),
+                    false,
                     tarResult.totalBytes(),
                     tarResult.totalSha256(),
                     chunkSizeBytes,
                     buildOutput.historyEnabled(),
                     Instant.now().toString(),
-                    country.bounds(),
-                    tarResult.parts()
+                    region.bounds(),
+                    tarResult.parts(),
+                    null
             );
 
-            ExtractManifest committed = cacheManager.commitExtract(expectedDataVersion, country.code(), tempTarPath, manifest);
-            logger.info("Finished extract {}/{} in {} ms (poiShards={}, buildingShards={}, boundaries={}, size={} bytes, parts={})",
-                    expectedDataVersion, country.code(), System.currentTimeMillis() - start,
+            ExtractManifest committed = cacheManager.commitExtract(expectedDataVersion, region.osmId(), tempTarPath, manifest);
+            logger.info("Finished extract {}/{} ({}) in {} ms (poiShards={}, buildingShards={}, boundaries={}, size={} bytes, parts={})",
+                    expectedDataVersion, region.osmId(), region.name(), System.currentTimeMillis() - start,
                     buildOutput.poiShardsCopied(), buildOutput.buildingShardsCopied(),
                     buildOutput.boundariesCopied(), tarResult.totalBytes(), tarResult.parts().size());
             return committed;
@@ -241,16 +278,13 @@ public class ExtractBuilderService {
         }
     }
 
-    S2CellUnion computeCountryCovering(DataStoreManager.StoreSnapshot snapshot,
-                                       CountryInfo country,
-                                       boolean includeHistory) throws RocksDBException {
+    S2CellUnion computeRegionCovering(DataStoreManager.StoreSnapshot snapshot,
+                                      RegionInfo region,
+                                      boolean includeHistory) throws RocksDBException {
         List<S2Polygon> polygons = new ArrayList<>();
         try (ReadOptions readOptions = new ReadOptions().setFillCache(false)) {
-            for (Long osmId : country.osmIds()) {
-                byte[] data = lookupBoundary(snapshot, osmId, readOptions);
-                if (data == null) {
-                    continue;
-                }
+            byte[] data = lookupBoundary(snapshot, region.osmId(), readOptions);
+            if (data != null) {
                 Boundary boundary = Boundary.getRootAsBoundary(ByteBuffer.wrap(data));
                 addBoundaryPolygons(boundary.geometry(), polygons);
                 if (includeHistory) {
@@ -263,6 +297,11 @@ public class ExtractBuilderService {
             }
         }
 
+        if (polygons.isEmpty()) {
+            throw new InvalidExtractRegionException(
+                    "Boundary geometry is missing or invalid for region " + region.osmId() + " (" + region.name() + ")");
+        }
+
         S2RegionCoverer coverer = S2RegionCoverer.builder()
                 .setMinLevel(0)
                 .setMaxLevel(COVERING_MAX_LEVEL)
@@ -270,25 +309,31 @@ public class ExtractBuilderService {
                 .build();
 
         ArrayList<S2CellId> expanded = new ArrayList<>();
-        if (!polygons.isEmpty()) {
-            for (S2Polygon polygon : polygons) {
-                ArrayList<S2CellId> partCells = new ArrayList<>();
-                coverer.getCovering(polygon, partCells);
-                expandCellsWithBuffer(partCells, expanded);
-            }
-        } else if (country.bounds() != null && country.bounds().size() == 4) {
-            S2LatLngRect rect = S2LatLngRect.fromPointPair(
-                    S2LatLng.fromDegrees(country.bounds().get(1), country.bounds().get(0)),
-                    S2LatLng.fromDegrees(country.bounds().get(3), country.bounds().get(2))
-            );
-            ArrayList<S2CellId> rectCells = new ArrayList<>();
-            coverer.getCovering(rect, rectCells);
-            expandCellsWithBuffer(rectCells, expanded);
+        for (S2Polygon polygon : polygons) {
+            ArrayList<S2CellId> partCells = new ArrayList<>();
+            coverer.getCovering(polygon, partCells);
+            expandCellsWithBuffer(partCells, expanded);
         }
 
         S2CellUnion union = new S2CellUnion();
         union.initFromCellIds(expanded);
+        if (union.size() == 0) {
+            throw new InvalidExtractRegionException(
+                    "Computed empty S2 covering for region " + region.osmId() + " (" + region.name() + ")");
+        }
         return union;
+    }
+
+    private void enforceCoveringAreaCap(RegionInfo region, S2CellUnion covering) {
+        double maxAreaKm2 = config.getExtractsConfiguration().getMaxCoveringAreaKm2();
+        double coveringAreaKm2 = covering.exactArea()
+                * RegionCatalogBuilder.EARTH_RADIUS_KM
+                * RegionCatalogBuilder.EARTH_RADIUS_KM;
+        if (coveringAreaKm2 > maxAreaKm2) {
+            throw new InvalidExtractRegionException(String.format(
+                    "Region %d (%s) S2 covering area %.1f km^2 exceeds maximum allowed %.1f km^2",
+                    region.osmId(), region.name(), coveringAreaKm2, maxAreaKm2));
+        }
     }
 
     private void expandCellsWithBuffer(List<S2CellId> baseCells, List<S2CellId> target) {
@@ -512,7 +557,7 @@ public class ExtractBuilderService {
     private TarPackageResult packageDirectoryToTar(Path sourceDir,
                                                    Path outputTar,
                                                    String dataVersion,
-                                                   String code,
+                                                   long osmId,
                                                    int chunkSizeBytes) throws IOException {
         List<Path> filesToPack;
         try (Stream<Path> walk = Files.walk(sourceDir)) {
@@ -527,7 +572,7 @@ public class ExtractBuilderService {
                 new BufferedOutputStream(Files.newOutputStream(outputTar), 256 * 1024),
                 chunkSizeBytes,
                 dataVersion,
-                code);
+                osmId);
              TarArchiveOutputStream tarOut = new TarArchiveOutputStream(hashingOut)) {
             tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
             tarOut.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX);
@@ -576,6 +621,12 @@ public class ExtractBuilderService {
 
     public static class ExtractCancelledException extends RuntimeException {
         public ExtractCancelledException(String message) {
+            super(message);
+        }
+    }
+
+    public static class InvalidExtractRegionException extends RuntimeException {
+        public InvalidExtractRegionException(String message) {
             super(message);
         }
     }
@@ -691,7 +742,7 @@ public class ExtractBuilderService {
         private final OutputStream delegate;
         private final int chunkSizeBytes;
         private final String dataVersion;
-        private final String code;
+        private final long osmId;
         private final MessageDigest totalDigest;
         private final MessageDigest chunkDigest;
         private final List<ExtractPart> parts = new ArrayList<>();
@@ -705,11 +756,11 @@ public class ExtractBuilderService {
         private ChunkedHashingOutputStream(OutputStream delegate,
                                            int chunkSizeBytes,
                                            String dataVersion,
-                                           String code) {
+                                           long osmId) {
             this.delegate = delegate;
             this.chunkSizeBytes = chunkSizeBytes;
             this.dataVersion = dataVersion;
-            this.code = code;
+            this.osmId = osmId;
             this.totalDigest = newSha256();
             this.chunkDigest = newSha256();
         }
@@ -746,7 +797,7 @@ public class ExtractBuilderService {
         private void finalizeCurrentChunk() {
             int index = parts.size();
             String sha256 = HexFormat.of().formatHex(chunkDigest.digest());
-            String url = String.format("/api/v1/extracts/%s/%s/parts/%d.bin", dataVersion, code, index);
+            String url = String.format("/api/v1/extracts/%s/%d/parts/%d.bin", dataVersion, osmId, index);
             parts.add(new ExtractPart(index, chunkOffset, chunkBytes, sha256, url));
             chunkOffset += chunkBytes;
             chunkBytes = 0;

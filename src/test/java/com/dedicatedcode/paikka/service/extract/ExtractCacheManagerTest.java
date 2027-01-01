@@ -41,16 +41,25 @@ class ExtractCacheManagerTest {
         ExtractCacheManager manager = new ExtractCacheManager(config, new ObjectMapper());
         manager.init();
 
-        commitDummy(manager, "v1", "DE", 1024);
-        commitDummy(manager, "v2", "FR", 1024);
+        commitDummy(manager, "v1", 62422L, "Bayern", 1024);
+        commitDummy(manager, "v2", 62761L, "Hessen", 1024);
 
-        assertThat(manager.getManifest("v1", "DE")).isPresent();
-        assertThat(manager.getManifest("v2", "FR")).isPresent();
+        assertThat(manager.getManifest("v1", 62422L)).isPresent();
+        assertThat(manager.getManifest("v2", 62761L)).isPresent();
+        assertThat(manager.listCachedManifests("v1")).extracting(ExtractManifest::osmId).containsExactly(62422L);
+        assertThat(manager.listCachedManifests("v2")).extracting(ExtractManifest::osmId).containsExactly(62761L);
 
         manager.purgeExceptVersion("v2");
 
-        assertThat(manager.getManifest("v1", "DE")).isEmpty();
-        assertThat(manager.getManifest("v2", "FR")).isPresent();
+        assertThat(manager.getManifest("v1", 62422L)).isEmpty();
+        assertThat(manager.listCachedManifests("v1")).isEmpty();
+        assertThat(manager.getManifest("v2", 62761L)).isPresent();
+        assertThat(manager.listCachedManifests("v2")).extracting(ExtractManifest::osmId).containsExactly(62761L);
+
+        // Fresh manager instance picks up existing cached entries on startup scan
+        ExtractCacheManager reloaded = new ExtractCacheManager(config, new ObjectMapper());
+        reloaded.init();
+        assertThat(reloaded.listCachedManifests("v2")).extracting(ExtractManifest::osmId).containsExactly(62761L);
     }
 
     @Test
@@ -59,31 +68,35 @@ class ExtractCacheManagerTest {
         ExtractCacheManager manager = new ExtractCacheManager(cacheDir, 2000L, new ObjectMapper());
         manager.init();
 
-        commitDummy(manager, "v1", "DE", 1000);
-        commitDummy(manager, "v1", "FR", 1000);
+        commitDummy(manager, "v1", 1001L, "Region A", 1000);
+        commitDummy(manager, "v1", 1002L, "Region B", 1000);
 
-        // Touch DE so FR becomes the least recently used entry
-        assertThat(manager.getManifest("v1", "DE")).isPresent();
+        // Touch 1001 so 1002 becomes the least recently used entry
+        assertThat(manager.getManifest("v1", 1001L)).isPresent();
 
-        // Committing NL (1000 bytes) pushes total to 3000 > 2000 -> FR should be evicted, DE & NL kept
-        commitDummy(manager, "v1", "NL", 1000);
+        // Committing 1003 (1000 bytes) pushes total to 3000 > 2000 -> 1002 should be evicted, 1001 & 1003 kept
+        commitDummy(manager, "v1", 1003L, "Region C", 1000);
 
-        assertThat(manager.getManifest("v1", "FR")).isEmpty();
-        assertThat(manager.getManifest("v1", "DE")).isPresent();
-        assertThat(manager.getManifest("v1", "NL")).isPresent();
+        assertThat(manager.getManifest("v1", 1002L)).isEmpty();
+        assertThat(manager.getManifest("v1", 1001L)).isPresent();
+        assertThat(manager.getManifest("v1", 1003L)).isPresent();
+        assertThat(manager.listCachedManifests("v1"))
+                .extracting(ExtractManifest::osmId)
+                .containsExactly(1001L, 1003L);
         assertThat(manager.getCurrentCacheBytes()).isEqualTo(2000L);
     }
 
-    private void commitDummy(ExtractCacheManager manager, String version, String code, int bytes) throws Exception {
-        Path staging = manager.createStagingDir(code);
-        Path tmpTar = staging.resolve(code + ".tar.tmp");
+    private void commitDummy(ExtractCacheManager manager, String version, long osmId, String name, int bytes) throws Exception {
+        Path staging = manager.createStagingDir(osmId);
+        Path tmpTar = staging.resolve(osmId + ".tar.tmp");
         Files.write(tmpTar, new byte[bytes]);
         ExtractManifest manifest = new ExtractManifest(
-                version, code, code, bytes, "deadbeef", bytes, false,
+                version, osmId, name, 4, "DE", false, (long) bytes, "deadbeef", bytes, false,
                 Instant.now().toString(), List.of(),
-                List.of(new ExtractPart(0, 0, bytes, "deadbeef", "/api/v1/extracts/" + version + "/" + code + "/parts/0.bin"))
+                List.of(new ExtractPart(0, 0, bytes, "deadbeef", "/api/v1/extracts/" + version + "/" + osmId + "/parts/0.bin")),
+                null
         );
-        manager.commitExtract(version, code, tmpTar, manifest);
+        manager.commitExtract(version, osmId, tmpTar, manifest);
         ExtractCacheManager.deleteRecursively(staging);
     }
 }

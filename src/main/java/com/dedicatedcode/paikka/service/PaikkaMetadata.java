@@ -7,8 +7,8 @@
  *  any later version.
  *
  *  Paikka is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied
- *  warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
  *  See the GNU Affero General Public License for more details.
  * You should have received a copy of the GNU Affero General Public License
  * along with Paikka. If not, see <https://www.gnu.org/licenses/>.
@@ -33,7 +33,9 @@ public record PaikkaMetadata(
         @JsonProperty("geometryFormat") String geometryFormat,
         @JsonProperty("historyEnabled") Boolean historyEnabled,
         @JsonProperty("historySchemaVersion") Integer historySchemaVersion,
-        @JsonProperty("regionCode") String regionCode,
+        @JsonProperty("regionOsmId") Long regionOsmId,
+        @JsonProperty("regionAdminLevel") Integer regionAdminLevel,
+        @JsonProperty("countryCode") String countryCode,
         @JsonProperty("regionName") String regionName,
         @JsonProperty("bounds") List<Double> bounds,
         @JsonProperty("coveringCells") List<Long> coveringCells
@@ -49,6 +51,6 @@ public record PaikkaMetadata(
             Integer historySchemaVersion
     ) {
         this(importTimestamp, dataVersion, files, gridLevel, paikkaVersion, geometryFormat,
-                historyEnabled, historySchemaVersion, null, null, null, null);
+                historyEnabled, historySchemaVersion, null, null, null, null, null, null);
     }
 }
